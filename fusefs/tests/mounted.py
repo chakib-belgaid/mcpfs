@@ -426,6 +426,47 @@ def main():
             check_concurrent_requests(root, gate)
         with mounted(Path(tmp) / "merged", named_servers=("alpha", "tools")) as root:
             check_merged_catalog(root)
+        with mounted(
+            Path(tmp) / "scoped",
+            (
+                "--allow-tool",
+                "do_stuff",
+                "--allow-tool",
+                "lookup",
+                "--no-exec-tool",
+                "lookup",
+                "--max-tool-calls",
+                "do_stuff=1",
+                "--allow-resource",
+                "foo://a/b/c",
+                "--allow-resource",
+                "skill://live",
+                "--deny-resource",
+                "skill://live/refs",
+            ),
+        ) as root:
+            assert sorted(os.listdir(root / "tools")) == ["do_stuff", "lookup"]
+            assert os.listdir(root / "skills/live") == ["SKILL.md"]
+            assert run_search(root, "bad/tool") == []
+            assert run_search(root, "today") == []
+            inspect_tool = root / "tools/lookup"
+            assert not os.access(inspect_tool, os.X_OK)
+            assert "user.mcp.remaining_calls" not in os.listxattr(inspect_tool)
+            assert inspect_tool.read_bytes().startswith(b"#!/bin/bash\n")
+            denied = subprocess.run(
+                [sys.argv[1], "invoke", inspect_tool, "{}"], capture_output=True, text=True
+            )
+            assert denied.returncode != 0
+            budgeted = root / "tools/do_stuff"
+            assert os.getxattr(budgeted, "user.mcp.remaining_calls") == b"1"
+            assert invoke(budgeted, {"foo": 5}) == {"foo": 5}
+            assert os.getxattr(budgeted, "user.mcp.remaining_calls") == b"0"
+            exhausted = subprocess.run(
+                [sys.argv[1], "invoke", budgeted, "{}"], capture_output=True, text=True
+            )
+            assert exhausted.returncode != 0
+            time.sleep(1.1)
+            assert not os.access(budgeted, os.X_OK)
 
 
 if __name__ == "__main__":

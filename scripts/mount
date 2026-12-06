@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if (( $# < 2 )); then
-  echo 'usage: mount SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]' >&2
+  echo 'usage: mount SERVER_URI MOUNTPOINT [OPTIONS...] [-- PROGRAM ARG...]' >&2
   echo '       mount MOUNTPOINT --server NAME URI [OPTIONS...] [--server NAME URI ...]' >&2
   exit 2
 fi

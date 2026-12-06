@@ -29,6 +29,7 @@ pub fn errno(error: FsError) -> i32 {
         FsError::NotDirectory => libc::ENOTDIR,
         FsError::IsDirectory => libc::EISDIR,
         FsError::BadHandle => libc::EBADF,
+        FsError::PermissionDenied => libc::EACCES,
         FsError::TooManyOpenFiles => libc::EMFILE,
         FsError::SnapshotBudget => libc::ENOSPC,
         FsError::NoAttribute => libc::ENODATA,
@@ -233,10 +234,12 @@ impl Ioctls {
         let mut call = state.lock().unwrap();
         match cmd {
             APPEND if input.len() == FRAME && output == 0 => {
+                vfs.check_tool_exec(ino, fh).map_err(errno)?;
                 call.append(input, &self.budget)?;
                 Ok(Prepared::Reply(Vec::new()))
             }
             RUN if input.is_empty() && output == 0 => {
+                vfs.check_tool_exec(ino, fh).map_err(errno)?;
                 let input = call.begin()?;
                 drop(call);
                 Ok(Prepared::Run(Run {
@@ -279,7 +282,13 @@ impl Run {
                 return Err(libc::EIO);
             }
         };
-        let result = vfs.invoke(ino, fh, arguments).await.map_err(errno)?;
+        let result = match vfs.invoke(ino, fh, arguments).await {
+            Ok(result) => result,
+            Err(error) => {
+                *state.lock().unwrap() = Call::Input(BufferedInput::default());
+                return Err(errno(error));
+            }
+        };
         state.lock().unwrap().finish(result.bytes, &budget)?;
         Ok(match result.status {
             ToolStatus::Json => RUN_SUCCEEDED,
@@ -443,5 +452,267 @@ mod tests {
         second.append(&frame(b"x"), &budget).unwrap();
         assert!(payload(&first.next().unwrap()).unwrap().is_empty());
         assert!(matches!(first.begin(), Err(libc::EALREADY)));
+    }
+
+    #[tokio::test]
+    async fn inspect_only_tools_and_call_budgets_enforce_eacces_and_drain_output() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let id = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let call_log = std::env::temp_dir().join(format!("mcpfs-ioctl-calls-{id}"));
+        let gate = std::env::temp_dir().join(format!("mcpfs-ioctl-gate-{id}"));
+        std::fs::create_dir_all(&gate).unwrap();
+        let fixture = root.join("../tests/mcp_server.py");
+
+        let args = [
+            OsString::from("/mount"),
+            "--server".into(),
+            "alpha".into(),
+            "stdio://".into(),
+            "--no-exec-tool".into(),
+            "lookup".into(),
+            "--max-tool-calls".into(),
+            "do_stuff=1".into(),
+            "--max-tool-calls".into(),
+            "fail=1".into(),
+            "--command".into(),
+            "python3".into(),
+            fixture.clone().into(),
+            "--fixture-name".into(),
+            "alpha".into(),
+            "--call-log".into(),
+            call_log.clone().into(),
+            "--hold-tool".into(),
+            gate.clone().into(),
+            "--server".into(),
+            "beta".into(),
+            "stdio://".into(),
+            "--read-only-tools".into(),
+            "--command".into(),
+            "python3".into(),
+            fixture.into(),
+            "--fixture-name".into(),
+            "beta".into(),
+        ];
+        let (_, servers) = mcpfs_vfs::parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, Path::new("/bin/mcpfs"), None)
+            .await
+            .unwrap();
+        let ioctls = Ioctls::default();
+
+        let lookup_path = |parts: &[&str]| {
+            parts.iter().fold(mcpfs_vfs::ROOT, |ino, part| {
+                vfs.lookup(ino, std::ffi::OsStr::new(part)).unwrap().ino
+            })
+        };
+
+        // Inspect-only via --no-exec-tool and --read-only-tools.
+        let remaining_attr = std::ffi::OsStr::new("user.mcp.remaining_calls");
+        for path in [
+            &["tools", "alpha:lookup"][..],
+            &["alpha", "tools", "lookup"][..],
+            &["tools", "beta:do_stuff"][..],
+        ] {
+            let ino = lookup_path(path);
+            assert_eq!(vfs.attr(ino, None).unwrap().perm, 0o400);
+            assert_eq!(vfs.getxattr(ino, remaining_attr), Err(FsError::NoAttribute));
+            assert!(
+                !vfs.listxattr(ino)
+                    .unwrap()
+                    .contains(&"user.mcp.remaining_calls")
+            );
+            assert!(
+                vfs.getxattr(ino, std::ffi::OsStr::new("user.mcp.input_schema"))
+                    .is_ok()
+            );
+            let opened = vfs.open(ino).await.unwrap();
+            assert!(
+                vfs.read(ino, opened.fh, 0, 64)
+                    .unwrap()
+                    .as_ref()
+                    .starts_with(b"#!/bin/bash\n")
+            );
+            assert_eq!(
+                ioctls
+                    .prepare(&vfs, ino, opened.fh, APPEND, &frame(b"{}"), 0)
+                    .err(),
+                Some(libc::EACCES)
+            );
+            assert_eq!(
+                ioctls.prepare(&vfs, ino, opened.fh, RUN, &[], 0).err(),
+                Some(libc::EACCES)
+            );
+            assert_eq!(
+                ioctls.prepare(&vfs, ino, opened.fh, 0xffff, &[], 0).err(),
+                Some(libc::ENOTTY)
+            );
+            ioctls.release(&vfs, ino, opened.fh);
+        }
+
+        // Unlimited tools omit user.mcp.remaining_calls; budgeted tools expose it dynamically.
+        let unlimited = lookup_path(&["tools", "alpha:rpc_error"]);
+        assert_eq!(
+            vfs.getxattr(unlimited, remaining_attr),
+            Err(FsError::NoAttribute)
+        );
+        assert!(
+            !vfs.listxattr(unlimited)
+                .unwrap()
+                .contains(&"user.mcp.remaining_calls")
+        );
+
+        // Merged and server-scoped paths share the same budgeted inode.
+        let do_stuff = lookup_path(&["tools", "alpha:do_stuff"]);
+        let server_do_stuff = lookup_path(&["alpha", "tools", "do_stuff"]);
+        assert_eq!(do_stuff, server_do_stuff);
+        assert_eq!(vfs.attr(do_stuff, None).unwrap().perm, 0o500);
+        assert_eq!(
+            vfs.getxattr(do_stuff, remaining_attr).unwrap().as_ref(),
+            b"1"
+        );
+        assert!(
+            vfs.listxattr(do_stuff)
+                .unwrap()
+                .contains(&"user.mcp.remaining_calls")
+        );
+
+        // Malformed JSON returns EINVAL without consuming the single call slot.
+        let bad = vfs.open(do_stuff).await.unwrap();
+        ioctls
+            .prepare(&vfs, do_stuff, bad.fh, APPEND, &frame(b"not-json"), 0)
+            .unwrap();
+        let Prepared::Run(bad_run) = ioctls.prepare(&vfs, do_stuff, bad.fh, RUN, &[], 0).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(bad_run.execute(&vfs).await, Err(libc::EINVAL));
+        assert_eq!(vfs.attr(do_stuff, None).unwrap().perm, 0o500);
+        assert_eq!(
+            vfs.getxattr(do_stuff, remaining_attr).unwrap().as_ref(),
+            b"1"
+        );
+        ioctls.release(&vfs, do_stuff, bad.fh);
+
+        // Two handles prepare concurrently against remaining == 1; exactly one wins on execute.
+        let first = vfs.open(do_stuff).await.unwrap();
+        let second = vfs.open(do_stuff).await.unwrap();
+        for fh in [first.fh, second.fh] {
+            ioctls
+                .prepare(&vfs, do_stuff, fh, APPEND, &frame(br#"{"foo":9}"#), 0)
+                .unwrap();
+        }
+        let Prepared::Run(run1) = ioctls
+            .prepare(&vfs, do_stuff, first.fh, RUN, &[], 0)
+            .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let Prepared::Run(run2) = ioctls
+            .prepare(&vfs, do_stuff, second.fh, RUN, &[], 0)
+            .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let release_gate = async {
+            while !gate.join("started").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // While the winning call is in flight, perm is already 0o400 and remaining_calls is 0.
+            assert_eq!(vfs.attr(server_do_stuff, None).unwrap().perm, 0o400);
+            assert_eq!(
+                vfs.getxattr(server_do_stuff, remaining_attr)
+                    .unwrap()
+                    .as_ref(),
+                b"0"
+            );
+            std::fs::File::create(gate.join("release")).unwrap();
+        };
+        let (r1, r2, ()) = tokio::join!(run1.execute(&vfs), run2.execute(&vfs), release_gate);
+        let (winner_fh, results) = if r1.is_ok() {
+            (first.fh, (r1, r2))
+        } else {
+            (second.fh, (r2, r1))
+        };
+        assert_eq!(results, (Ok(RUN_SUCCEEDED), Err(libc::EACCES)));
+        assert_eq!(vfs.attr(do_stuff, None).unwrap().perm, 0o400);
+        assert_eq!(
+            vfs.getxattr(do_stuff, remaining_attr).unwrap().as_ref(),
+            b"0"
+        );
+        assert!(
+            vfs.listxattr(do_stuff)
+                .unwrap()
+                .contains(&"user.mcp.remaining_calls")
+        );
+
+        let assert_exhausted = |fh| {
+            for (cmd, input) in [(APPEND, &frame(b"{}")[..]), (RUN, &[][..])] {
+                assert_eq!(
+                    ioctls.prepare(&vfs, do_stuff, fh, cmd, input, 0).err(),
+                    Some(libc::EACCES)
+                );
+            }
+        };
+
+        // NEXT still drains the N-th call's output after 0 calls remain.
+        assert_exhausted(winner_fh);
+        let Prepared::Reply(chunk) = ioctls
+            .prepare(&vfs, do_stuff, winner_fh, NEXT, &[], FRAME as u32)
+            .unwrap()
+        else {
+            panic!("expected Reply");
+        };
+        let value: Value = serde_json::from_slice(payload(&chunk).unwrap()).unwrap();
+        assert_eq!(value["foo"], 9);
+        let Prepared::Reply(eof) = ioctls
+            .prepare(&vfs, do_stuff, winner_fh, NEXT, &[], FRAME as u32)
+            .unwrap()
+        else {
+            panic!("expected EOF");
+        };
+        assert!(payload(&eof).unwrap().is_empty());
+        assert_exhausted(winner_fh);
+        ioctls.release(&vfs, do_stuff, first.fh);
+        ioctls.release(&vfs, do_stuff, second.fh);
+
+        // Subsequent opens remain readable for inspection but reject APPEND and RUN with EACCES.
+        let after = vfs.open(do_stuff).await.unwrap();
+        assert!(
+            !vfs.read(do_stuff, after.fh, 0, 32)
+                .unwrap()
+                .as_ref()
+                .is_empty()
+        );
+        assert_exhausted(after.fh);
+        ioctls.release(&vfs, do_stuff, after.fh);
+
+        // A tool returning isError: true also consumes its budget slot.
+        let fail_ino = lookup_path(&["tools", "alpha:fail"]);
+        assert_eq!(vfs.attr(fail_ino, None).unwrap().perm, 0o500);
+        let fail_fh = vfs.open(fail_ino).await.unwrap();
+        ioctls
+            .prepare(&vfs, fail_ino, fail_fh.fh, APPEND, &frame(b"{}"), 0)
+            .unwrap();
+        let Prepared::Run(fail_run) = ioctls
+            .prepare(&vfs, fail_ino, fail_fh.fh, RUN, &[], 0)
+            .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(fail_run.execute(&vfs).await, Ok(RUN_FAILED));
+        assert_eq!(vfs.attr(fail_ino, None).unwrap().perm, 0o400);
+        ioctls.release(&vfs, fail_ino, fail_fh.fh);
+
+        let calls = std::fs::read_to_string(&call_log).unwrap();
+        let _ = std::fs::remove_file(&call_log);
+        let _ = std::fs::remove_dir_all(&gate);
+        assert_eq!(calls.lines().collect::<Vec<_>>(), ["do_stuff", "fail"]);
+        sessions.shutdown().await.unwrap();
     }
 }

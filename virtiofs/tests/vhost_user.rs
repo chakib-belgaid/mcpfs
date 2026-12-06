@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use fuse_backend_rs::abi::fuse_abi::{
-    AttrOut, Dirent, EntryOut, GETATTR_FH, GetattrIn, GetxattrIn, InHeader, InitIn, InitOut,
-    IoctlIn, IoctlOut, Opcode, OpenIn, OpenOut, OutHeader, ReadIn, ReleaseIn, SetattrIn,
+    AccessIn, AttrOut, Dirent, EntryOut, GETATTR_FH, GetattrIn, GetxattrIn, InHeader, InitIn,
+    InitOut, IoctlIn, IoctlOut, Opcode, OpenIn, OpenOut, OutHeader, ReadIn, ReleaseIn, SetattrIn,
 };
 use mcpfs_ioctl::{APPEND, FRAME, NEXT, RUN, RUN_SUCCEEDED};
 use vhost::vhost_user::message::{
@@ -103,18 +103,30 @@ impl Drop for Daemon {
 }
 
 fn start_daemon(socket: &Path, gate: &Path) -> Result<Daemon> {
+    start_daemon_with(socket, gate, &[], false)
+}
+
+fn start_daemon_with(
+    socket: &Path,
+    gate: &Path,
+    options: &[&str],
+    pipe_stderr: bool,
+) -> Result<Daemon> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mcpfs-virtiofs"));
+    cmd.args(["--guest-helper", HELPER, "stdio://"])
+        .arg(socket)
+        .args(options)
+        .args(["--", "python3"])
+        .arg(fixture)
+        .arg("--hold-tool")
+        .arg(gate)
+        .arg("--large-resource");
+    if pipe_stderr {
+        cmd.stderr(std::process::Stdio::piped());
+    }
     Ok(Daemon(
-        Command::new(env!("CARGO_BIN_EXE_mcpfs-virtiofs"))
-            .args(["--guest-helper", HELPER, "stdio://"])
-            .arg(socket)
-            .args(["--", "python3"])
-            .arg(fixture)
-            .arg("--hold-tool")
-            .arg(gate)
-            .arg("--large-resource")
-            .spawn()
-            .context("starting the virtio-fs daemon")?,
+        cmd.spawn().context("starting the virtio-fs daemon")?,
     ))
 }
 
@@ -494,7 +506,12 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
         .prefix("mcpfs-vu-")
         .tempdir_in("/tmp")?;
     let socket = directory.path().join("device.sock");
-    let mut daemon = start_daemon(&socket, directory.path())?;
+    let mut daemon = start_daemon_with(
+        &socket,
+        directory.path(),
+        &["--no-exec-tool", "lookup", "--max-tool-calls", "fail=0"],
+        false,
+    )?;
     let stream = daemon.connect(&socket)?;
     assert_eq!(socket.metadata()?.permissions().mode() & 0o777, 0o600);
     let mut guest = Guest::new(stream)?;
@@ -581,6 +598,12 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
     assert!(script.starts_with(b"#!/bin/bash\n"));
     assert!(std::str::from_utf8(&script)?.contains(HELPER));
 
+    let mut denied = Vec::new();
+    for name in ["lookup", "fail"] {
+        let ino = guest.lookup(ROOT, &["tools", name])?.nodeid;
+        denied.push((ino, guest.open(Opcode::Open, ino)?));
+    }
+
     let args = br#"{"foo":7}"#;
     let mut frame = [0; FRAME];
     frame[..4].copy_from_slice(&(args.len() as u32).to_le_bytes());
@@ -616,6 +639,14 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
         error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
         Some(libc::EAGAIN)
     );
+    for (ino, fh) in denied {
+        let error = guest.ioctl(ino, fh, RUN, &[], 0).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        guest.release(Opcode::Release, ino, fh)?;
+    }
     let deadline = Instant::now() + TIMEOUT;
     while !directory.path().join("started").exists() {
         ensure!(
@@ -706,4 +737,269 @@ fn guest_open_capacity_recovers_after_release_and_destroy() -> Result<()> {
     guest.open(Opcode::Open, resource)?;
     drop(guest);
     daemon.wait_for_disconnect()
+}
+
+#[test]
+fn virtiofs_enforces_catalog_filters_inspect_only_tools_and_call_budgets() -> Result<()> {
+    let directory = tempfile::Builder::new()
+        .prefix("mcpfs-vu-")
+        .tempdir_in("/tmp")?;
+    let socket = directory.path().join("device.sock");
+    std::fs::File::create(directory.path().join("release"))?;
+    let mut daemon = start_daemon_with(
+        &socket,
+        directory.path(),
+        &[
+            "--allow-tool",
+            "do_stuff",
+            "--allow-tool",
+            "lookup",
+            "--allow-tool",
+            "fail",
+            "--deny-tool",
+            "fail",
+            "--no-exec-tool",
+            "lookup",
+            "--no-exec-tool",
+            "delete_fil",
+            "--max-tool-calls",
+            "do_stuff=1",
+            "--allow-resource",
+            "foo://",
+            "--allow-resource",
+            "foo://a/blob",
+            "--deny-resource",
+            "foo://a/blob",
+            "--allow-resource",
+            "skill://live",
+            "--deny-resource",
+            "skill://live/refs",
+            "--deny-resource",
+            "skill://org/demo/ref/a.txt",
+            "--resource",
+            "param://explicit",
+            "--deny-resource",
+            "param://explicit",
+            "--allow-resource",
+            "missing://",
+            "--deny-resource",
+            "skill://live/reef",
+        ],
+        true,
+    )?;
+    let mut guest = Guest::new(daemon.connect(&socket)?)?;
+    guest.init()?;
+
+    // skill://live is allowed while skill://live/refs and its children are denied.
+    let live_dir = guest.lookup(ROOT, &["skills", "live"])?.nodeid;
+    let live_fh = guest.open(Opcode::Opendir, live_dir)?;
+    let live_listing = guest.read(Opcode::Readdir, live_dir, live_fh, 0, 4096)?;
+    assert_eq!(names(&live_listing)?, [".", "..", "SKILL.md"]);
+    guest.release(Opcode::Releasedir, live_dir, live_fh)?;
+
+    let tools_dir = guest.lookup(ROOT, &["tools"])?.nodeid;
+    let tools_fh = guest.open(Opcode::Opendir, tools_dir)?;
+    let tools_listing = guest.read(Opcode::Readdir, tools_dir, tools_fh, 0, 4096)?;
+    assert_eq!(names(&tools_listing)?, [".", "..", "do_stuff", "lookup"]);
+    guest.release(Opcode::Releasedir, tools_dir, tools_fh)?;
+
+    for excluded in [
+        &["tools", "fail"][..],
+        &["tools", "bad%2Ftool"],
+        &["resources", "foo", "a", "blob"],
+        &["skills", "live", "refs"],
+        &["skills", "org"],
+    ] {
+        let err = guest.lookup(ROOT, excluded).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(libc::ENOENT)
+        );
+    }
+
+    let search = guest.lookup(ROOT, &["search"])?.nodeid;
+    let search_fh = guest.open(Opcode::Open, search)?;
+    let search_bytes = guest.read(Opcode::Read, search, search_fh, 0, 8192)?;
+    let search_text = std::str::from_utf8(&search_bytes)?;
+    assert!(search_text.contains("tools/do_stuff"));
+    assert!(search_text.contains("tools/lookup"));
+    assert!(search_text.contains("resources/foo/a/b/c"));
+    assert!(search_text.contains("skills/live/SKILL.md"));
+    for hidden in ["fail", "bad%2Ftool", "blob", "demo", "today"] {
+        assert!(!search_text.contains(hidden), "search leaked {hidden}");
+    }
+    guest.release(Opcode::Release, search, search_fh)?;
+
+    let mut remaining_xattr = GetxattrIn {
+        size: 64,
+        ..Default::default()
+    }
+    .as_slice()
+    .to_vec();
+    remaining_xattr.extend_from_slice(b"user.mcp.remaining_calls\0");
+
+    // Inspect-only tool (0o400): readable + schema xattr, no remaining_calls xattr, X_OK and APPEND/RUN rejected.
+    let inspect = guest.lookup(ROOT, &["tools", "lookup"])?;
+    assert_eq!(inspect.attr.mode & 0o777, 0o400);
+    let no_budget_err = guest
+        .send(Opcode::Getxattr, inspect.nodeid, &remaining_xattr)
+        .unwrap_err();
+    assert_eq!(
+        no_budget_err
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error),
+        Some(libc::ENODATA)
+    );
+    guest.send(
+        Opcode::Access,
+        inspect.nodeid,
+        AccessIn {
+            mask: libc::R_OK as u32,
+            ..Default::default()
+        }
+        .as_slice(),
+    )?;
+    let exec_err = guest
+        .send(
+            Opcode::Access,
+            inspect.nodeid,
+            AccessIn {
+                mask: libc::X_OK as u32,
+                ..Default::default()
+            }
+            .as_slice(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        exec_err
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error),
+        Some(libc::EACCES)
+    );
+    let inspect_fh = guest.open(Opcode::Open, inspect.nodeid)?;
+    assert!(
+        guest
+            .read(Opcode::Read, inspect.nodeid, inspect_fh, 0, 64)?
+            .starts_with(b"#!/bin/bash\n")
+    );
+    let mut schema_xattr = GetxattrIn {
+        size: 1024,
+        ..Default::default()
+    }
+    .as_slice()
+    .to_vec();
+    schema_xattr.extend_from_slice(b"user.mcp.input_schema\0");
+    assert!(
+        !guest
+            .send(Opcode::Getxattr, inspect.nodeid, &schema_xattr)?
+            .is_empty()
+    );
+
+    let args = br#"{"foo":3}"#;
+    let mut frame = [0; FRAME];
+    frame[..4].copy_from_slice(&(args.len() as u32).to_le_bytes());
+    frame[4..4 + args.len()].copy_from_slice(args);
+    for (cmd, payload) in [(APPEND, &frame[..]), (RUN, &[][..])] {
+        let err = guest
+            .ioctl(inspect.nodeid, inspect_fh, cmd, payload, 0)
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(libc::EACCES)
+        );
+    }
+    guest.release(Opcode::Release, inspect.nodeid, inspect_fh)?;
+
+    // Budgeted tool (N=1): starts 0o500 with remaining_calls=1, transitions to 0o400 and 0 after RUN.
+    let budgeted = guest.lookup(ROOT, &["tools", "do_stuff"])?;
+    assert_eq!(budgeted.attr.mode & 0o777, 0o500);
+    assert_eq!(
+        guest.send(Opcode::Getxattr, budgeted.nodeid, &remaining_xattr)?,
+        b"1"
+    );
+    guest.send(
+        Opcode::Access,
+        budgeted.nodeid,
+        AccessIn {
+            mask: libc::X_OK as u32,
+            ..Default::default()
+        }
+        .as_slice(),
+    )?;
+    let fh1 = guest.open(Opcode::Open, budgeted.nodeid)?;
+    assert_eq!(guest.ioctl(budgeted.nodeid, fh1, APPEND, &frame, 0)?.0, 0);
+    assert_eq!(
+        guest.ioctl(budgeted.nodeid, fh1, RUN, &[], 0)?.0,
+        RUN_SUCCEEDED
+    );
+
+    let after_attr: AttrOut = decode(&guest.send(
+        Opcode::Getattr,
+        budgeted.nodeid,
+        GetattrIn::default().as_slice(),
+    )?)?;
+    assert_eq!(after_attr.attr.mode & 0o777, 0o400);
+    assert_eq!(
+        guest.send(Opcode::Getxattr, budgeted.nodeid, &remaining_xattr)?,
+        b"0"
+    );
+    let exec_after = guest
+        .send(
+            Opcode::Access,
+            budgeted.nodeid,
+            AccessIn {
+                mask: libc::X_OK as u32,
+                ..Default::default()
+            }
+            .as_slice(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        exec_after
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error),
+        Some(libc::EACCES)
+    );
+
+    let (_, out_frame) = guest.ioctl(budgeted.nodeid, fh1, NEXT, &[], FRAME)?;
+    let out_len = u32::from_le_bytes(out_frame[..4].try_into()?) as usize;
+    assert_eq!(&out_frame[4..4 + out_len], args);
+    let (_, eof_frame) = guest.ioctl(budgeted.nodeid, fh1, NEXT, &[], FRAME)?;
+    assert_eq!(&eof_frame[..4], [0; 4]);
+    guest.release(Opcode::Release, budgeted.nodeid, fh1)?;
+
+    let fh2 = guest.open(Opcode::Open, budgeted.nodeid)?;
+    for (cmd, payload) in [(APPEND, &frame[..]), (RUN, &[][..])] {
+        let err = guest
+            .ioctl(budgeted.nodeid, fh2, cmd, payload, 0)
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(libc::EACCES)
+        );
+    }
+    guest.release(Opcode::Release, budgeted.nodeid, fh2)?;
+
+    drop(guest);
+    daemon.wait_for_disconnect()?;
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut daemon.0.stderr.take().unwrap(), &mut stderr)?;
+    for warning in [
+        "--no-exec-tool 'delete_fil' matched no advertised tool",
+        "--allow-resource 'missing://' matched no discovered resource URI",
+        "--deny-resource 'skill://live/reef' matched no discovered resource URI",
+    ] {
+        assert!(
+            stderr.contains(warning),
+            "missing {warning} in stderr: {stderr}"
+        );
+    }
+    assert_eq!(
+        stderr.matches("matched no discovered resource URI").count(),
+        2
+    );
+    Ok(())
 }

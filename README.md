@@ -73,6 +73,19 @@ Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bear
 
 The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
 
+### Catalog filters and tool budgets
+
+Run the [FUSE policy demo](examples/fuse-policy/README.md) to mount a limited catalog for a job, inspect a tool, and spend a one-call budget.
+
+Each server accepts mount-time discovery filters and tool execution limits on both `mcpfs-fusefs` and `mcpfs-virtiofs`:
+
+- `--allow-tool NAME` and `--deny-tool NAME` include or exclude advertised tools by exact name (`--deny-tool` overrides `--allow-tool`). Tool names in `--allow-tool`, `--deny-tool`, `--no-exec-tool`, or `--max-tool-calls NAME=N` that match no advertised tool emit a warning on stderr at mount time.
+- `--allow-resource URI` and `--deny-resource URI` include or exclude a resource or skill URI and its `/`-delimited descendants. A trailing slash is significant. `foo://a/b` and `foo://a/b/` identify distinct resources. A scheme-only rule such as `skill://` matches every URI with that prefix. Query strings and fragments are part of the URI identity. To match `foo://a/b?x=1` or `foo://a/b#section` directly, include the suffix in the rule. Rules with either suffix match the full URI exactly. A rule that matches no URI encountered during discovery emits a mount-time warning on stderr. Discovery still skips filtered dynamic skill directories, so URIs found only inside them may be unknown. `--deny-resource` takes precedence. Excluded entries are omitted from directory listings, lookups, extended attributes, and `search`.
+- `--read-only-tools` and `--no-exec-tool NAME` expose matching tools with mode `0400` (`r--`), omit `user.mcp.remaining_calls`, and reject invocation ioctls with `EACCES`. Direct execution (`./tool --help`) fails without `+x`; read the script text, inspect `user.mcp.input_schema`, or run `bash PATH --help` instead.
+- `--max-tool-calls N` sets a default per-tool invocation budget for the server, and `--max-tool-calls NAME=N` sets the budget for `NAME` (`--read-only-tools` and `--no-exec-tool` still force inspect-only mode). Budgeted tools expose their remaining count via `user.mcp.remaining_calls`. Once `0` calls remain, the inode transitions from `0500` to `0400`, `user.mcp.remaining_calls` reads `0`, and subsequent invocations return `EACCES`.
+
+A mount option that requires a value reports an error if another mount option follows immediately. Use `--option=VALUE` to pass a literal value that looks like a mount option, as in `--deny-tool=--read-only-tools`.
+
 ## Serve a virtio-fs share
 
 Install the `mcpfs` binary and Bash inside the Linux guest for executable tool and search scripts. On the host, run the virtio-fs backend with that guest binary's path and a socket in a private runtime directory.
@@ -181,6 +194,7 @@ Every tool invocation sends a separate MCP request. A tool call clears its serve
 | `user.mcp.mime_type` | Advertised MIME, updated by a read response when supplied |
 | `user.mcp.name`, `user.mcp.description` | Advertised tool or resource name and optional description |
 | `user.mcp.input_schema`, `user.mcp.output_schema` | JSON schemas; output schema when advertised |
+| `user.mcp.remaining_calls` | Remaining invocations on budgeted tools (`0` when exhausted; absent otherwise) |
 | `user.mcp.frontmatter`, `user.mcp.digest` | Advertised skill entry metadata and per-file digest, where supplied |
 
 `getfattr -d -m '^user\.mcp\.' PATH` lists metadata. Linux limits individual xattrs to 64 KiB.
