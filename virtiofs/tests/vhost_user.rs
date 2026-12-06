@@ -746,7 +746,7 @@ fn virtiofs_enforces_catalog_filters_inspect_only_tools_and_call_budgets() -> Re
             "--max-tool-calls",
             "do_stuff=1",
             "--allow-resource",
-            "foo://a/b/c",
+            "foo://",
             "--allow-resource",
             "foo://a/blob",
             "--deny-resource",
@@ -755,6 +755,16 @@ fn virtiofs_enforces_catalog_filters_inspect_only_tools_and_call_budgets() -> Re
             "skill://live",
             "--deny-resource",
             "skill://live/refs",
+            "--deny-resource",
+            "skill://org/demo/ref/a.txt",
+            "--resource",
+            "param://explicit",
+            "--deny-resource",
+            "param://explicit",
+            "--allow-resource",
+            "missing://",
+            "--deny-resource",
+            "skill://live/reef",
         ],
         true,
     )?;
@@ -958,9 +968,19 @@ fn virtiofs_enforces_catalog_filters_inspect_only_tools_and_call_budgets() -> Re
     daemon.wait_for_disconnect()?;
     let mut stderr = String::new();
     std::io::Read::read_to_string(&mut daemon.0.stderr.take().unwrap(), &mut stderr)?;
-    assert!(
-        stderr.contains("--no-exec-tool 'delete_fil' matched no advertised tool"),
-        "missing unmatched tool warning in stderr: {stderr}"
+    for warning in [
+        "--no-exec-tool 'delete_fil' matched no advertised tool",
+        "--allow-resource 'missing://' matched no discovered resource URI",
+        "--deny-resource 'skill://live/reef' matched no discovered resource URI",
+    ] {
+        assert!(
+            stderr.contains(warning),
+            "missing {warning} in stderr: {stderr}"
+        );
+    }
+    assert_eq!(
+        stderr.matches("matched no discovered resource URI").count(),
+        2
     );
     Ok(())
 }

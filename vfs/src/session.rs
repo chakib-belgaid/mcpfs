@@ -19,12 +19,22 @@ pub(crate) enum ToolPolicy {
     Budget(u64),
 }
 
-fn uri_matches(rule: &str, uri: &str) -> bool {
-    let rule = if rule.ends_with("://") {
+fn uri_rule_base(rule: &str) -> &str {
+    if rule.ends_with("://") || rule.contains(['?', '#']) {
         rule
     } else {
         rule.strip_suffix('/').unwrap_or(rule)
-    };
+    }
+}
+
+fn uri_matches(rule: &str, uri: &str) -> bool {
+    if rule.contains(['?', '#']) {
+        return uri == rule;
+    }
+    if rule.ends_with("://") {
+        return uri.starts_with(rule);
+    }
+    let rule = uri_rule_base(rule);
     uri == rule
         || uri
             .strip_prefix(rule)
@@ -55,7 +65,7 @@ impl Policy {
             .any(|rule| uri_matches(rule, uri))
     }
 
-    pub(crate) fn allows_resource(&self, uri: &str) -> bool {
+    fn allows_resource(&self, uri: &str) -> bool {
         !self.is_resource_denied(uri)
             && (self.allow_resources.is_empty()
                 || self
@@ -72,8 +82,8 @@ impl Policy {
             return true;
         }
         self.allow_resources.iter().any(|rule| {
-            !self.is_resource_denied(rule)
-                && (uri_matches(rule, dir_uri) || uri_matches(dir_uri, rule))
+            uri_matches(rule, dir_uri)
+                || (uri_matches(dir_uri, rule) && !self.is_resource_denied(uri_rule_base(rule)))
         })
     }
 
@@ -126,6 +136,44 @@ impl Policy {
             self.tool_call_limits.keys().map(String::as_str).collect(),
         );
         warnings
+    }
+}
+
+pub(crate) struct ResourceDiscovery<'a> {
+    policy: &'a Policy,
+    unmatched_allow: Vec<&'a str>,
+    unmatched_deny: Vec<&'a str>,
+}
+
+impl<'a> ResourceDiscovery<'a> {
+    pub(crate) fn new(policy: &'a Policy) -> Self {
+        Self {
+            policy,
+            unmatched_allow: policy.allow_resources.iter().map(String::as_str).collect(),
+            unmatched_deny: policy.deny_resources.iter().map(String::as_str).collect(),
+        }
+    }
+
+    pub(crate) fn include(&mut self, uri: &str) -> bool {
+        self.unmatched_allow.retain(|rule| !uri_matches(rule, uri));
+        self.unmatched_deny.retain(|rule| !uri_matches(rule, uri));
+        self.policy.allows_resource(uri)
+    }
+
+    pub(crate) fn allows_under(&self, directory: &str) -> bool {
+        self.policy.allows_resource_under(directory)
+    }
+
+    pub(crate) fn warn_unmatched(self, label: &str) {
+        for (flag, mut rules) in [
+            ("--allow-resource", self.unmatched_allow),
+            ("--deny-resource", self.unmatched_deny),
+        ] {
+            rules.sort_unstable();
+            for rule in rules {
+                eprintln!("mcpfs: {label}: {flag} '{rule}' matched no discovered resource URI");
+            }
+        }
     }
 }
 
@@ -481,6 +529,39 @@ pub(crate) async fn start_servers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_rules_match_schemes_paths_and_suffixes() {
+        for (rule, uri, expected) in [
+            ("skill://", "skill://live/SKILL.md", true),
+            ("foo://", "foo://a/b?x=1#section", true),
+            ("foo://", "foobar://a/b", false),
+            ("file://", "file:///docs/a", true),
+            ("file:///", "file:///docs/a", true),
+            ("file:///", "file://host/docs/a", false),
+            ("foo://a/b", "foo://a/b?x=1", false),
+            ("foo://a/b", "foo://a/b#section", false),
+            ("foo://a/b", "foo://a/b/c?x=1", true),
+            ("foo://a/b?x=1", "foo://a/b?x=1", true),
+            ("foo://a/b?x=1", "foo://a/b?x=1/c", false),
+            ("foo://a/b#section/", "foo://a/b#section", false),
+        ] {
+            assert_eq!(uri_matches(rule, uri), expected, "{rule:?} vs {uri:?}");
+        }
+    }
+
+    #[test]
+    fn skill_walk_respects_the_same_trailing_slash_rules_as_resource_filters() {
+        let policy = Policy {
+            allow_resources: HashSet::from(["skill://live/refs/".into()]),
+            deny_resources: HashSet::from(["skill://live/refs//".into()]),
+            ..Policy::default()
+        };
+        assert!(policy.allows_resource_under("skill://live"));
+        assert!(policy.allows_resource_under("skill://live/refs"));
+        assert!(policy.allows_resource("skill://live/refs/today"));
+        assert!(!policy.allows_resource("skill://live/refs//private"));
+    }
 
     #[tokio::test]
     async fn failed_server_cancels_pending_startup() {
