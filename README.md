@@ -75,6 +75,8 @@ The example exposes `docs/tools/` and the namespaces provided by `local/`. The m
 
 ### Catalog filters and tool budgets
 
+Run the [FUSE policy demo](examples/fuse-policy/README.md) to mount a limited catalog for a job, inspect a tool, and spend a one-call budget.
+
 Each server accepts mount-time discovery filters and tool execution limits on both `mcpfs-fusefs` and `mcpfs-virtiofs`:
 
 - `--allow-tool NAME` and `--deny-tool NAME` include or exclude advertised tools by exact name (`--deny-tool` overrides `--allow-tool`). Tool names in `--allow-tool`, `--deny-tool`, `--no-exec-tool`, or `--max-tool-calls NAME=N` that match no advertised tool emit a warning on stderr at mount time.
