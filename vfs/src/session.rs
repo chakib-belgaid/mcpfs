@@ -19,14 +19,6 @@ pub(crate) enum ToolPolicy {
     Budget(u64),
 }
 
-fn uri_rule_base(rule: &str) -> &str {
-    if rule.ends_with("://") || rule.contains(['?', '#']) {
-        rule
-    } else {
-        rule.strip_suffix('/').unwrap_or(rule)
-    }
-}
-
 fn uri_matches(rule: &str, uri: &str) -> bool {
     if rule.contains(['?', '#']) {
         return uri == rule;
@@ -34,7 +26,11 @@ fn uri_matches(rule: &str, uri: &str) -> bool {
     if rule.ends_with("://") {
         return uri.starts_with(rule);
     }
-    let rule = uri_rule_base(rule);
+    if rule.ends_with('/') {
+        return uri
+            .strip_prefix(rule)
+            .is_some_and(|rest| !rest.starts_with(['?', '#']));
+    }
     uri == rule
         || uri
             .strip_prefix(rule)
@@ -82,8 +78,8 @@ impl Policy {
             return true;
         }
         self.allow_resources.iter().any(|rule| {
-            uri_matches(rule, dir_uri)
-                || (uri_matches(dir_uri, rule) && !self.is_resource_denied(uri_rule_base(rule)))
+            !self.is_resource_denied(rule)
+                && (uri_matches(rule, dir_uri) || uri_matches(dir_uri, rule))
         })
     }
 
@@ -572,6 +568,15 @@ mod tests {
             ("file://", "file:///docs/a", true),
             ("file:///", "file:///docs/a", true),
             ("file:///", "file://host/docs/a", false),
+            ("foo://a/b/", "foo://a/b", false),
+            ("foo://a/b/", "foo://a/b/", true),
+            ("foo://a/b/", "foo://a/b/c", true),
+            ("foo://a/b/", "foo://a/b/c?x=1", true),
+            ("foo://a/b/", "foo://a/b/?x=1", false),
+            ("foo://a/b/", "foo://a/b/#section", false),
+            ("foo://a/b/", "foo://a/bc", false),
+            ("foo://a/b//", "foo://a/b/", false),
+            ("foo://a/b//", "foo://a/b//c", true),
             ("foo://a/b", "foo://a/b?x=1", false),
             ("foo://a/b", "foo://a/b#section", false),
             ("foo://a/b", "foo://a/b/c?x=1", true),
@@ -592,8 +597,22 @@ mod tests {
         };
         assert!(policy.allows_resource_under("skill://live"));
         assert!(policy.allows_resource_under("skill://live/refs"));
+        assert!(!policy.allows_resource("skill://live/refs"));
+        assert!(policy.allows_resource("skill://live/refs/"));
         assert!(policy.allows_resource("skill://live/refs/today"));
         assert!(!policy.allows_resource("skill://live/refs//private"));
+
+        let deny_children = Policy {
+            deny_resources: HashSet::from(["skill://live/refs/".into()]),
+            ..Policy::default()
+        };
+        assert!(deny_children.allows_resource_under("skill://live"));
+        assert!(deny_children.allows_resource_under("skill://live/refs"));
+        assert!(!deny_children.allows_resource_under("skill://live/refs/child"));
+        assert!(deny_children.allows_resource("skill://live/refs"));
+        assert!(!deny_children.allows_resource("skill://live/refs/"));
+        assert!(deny_children.allows_resource("skill://live/refs/?x=1"));
+        assert!(!deny_children.allows_resource("skill://live/refs/today"));
     }
 
     #[test]
@@ -845,19 +864,22 @@ mod tests {
         assert!(beta.policy.allows_tool("anything"));
         assert_eq!(beta.policy.tool_policy("anything"), ToolPolicy::InspectOnly);
 
-        // Trailing slashes match the directory itself and its descendants, not sibling prefixes.
+        // A trailing slash sets the match boundary for both allow and deny rules.
         let dir_policy = Policy {
             allow_resources: HashSet::from(["skill://live/".into()]),
             deny_resources: HashSet::from(["skill://live/refs/".into()]),
             ..Policy::default()
         };
-        assert!(dir_policy.allows_resource("skill://live"));
+        assert!(!dir_policy.allows_resource("skill://live"));
+        assert!(dir_policy.allows_resource("skill://live/"));
         assert!(dir_policy.allows_resource("skill://live/SKILL.md"));
         assert!(!dir_policy.allows_resource("skill://lively/SKILL.md"));
-        assert!(!dir_policy.allows_resource("skill://live/refs"));
+        assert!(dir_policy.allows_resource("skill://live/refs"));
+        assert!(!dir_policy.allows_resource("skill://live/refs/"));
         assert!(!dir_policy.allows_resource("skill://live/refs/today"));
         assert!(dir_policy.allows_resource_under("skill://live"));
-        assert!(!dir_policy.allows_resource_under("skill://live/refs"));
+        assert!(dir_policy.allows_resource_under("skill://live/refs"));
+        assert!(!dir_policy.allows_resource_under("skill://live/refs/child"));
 
         for (bad_args, expected) in [
             (

@@ -1520,9 +1520,9 @@ mod tests {
         let index = std::str::from_utf8(index).unwrap();
         assert!(!index.contains("today"));
 
-        // 3. --allow-resource skill://live walks the tree and exposes SKILL.md and refs/today.
+        // 3. A trailing-slash allow rule still walks the root to find matching children.
         let allow_root = Policy {
-            allow_resources: HashSet::from(["skill://live".into()]),
+            allow_resources: HashSet::from(["skill://live/".into()]),
             ..Policy::default()
         };
         let tree = catalog(
