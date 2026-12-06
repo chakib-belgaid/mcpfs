@@ -2,11 +2,14 @@
 
 Give a batch job a mount with just the resources and tools it needs. In this example the job can read a document and a skill, inspect the `lookup` tool, and run `do_stuff` once.
 
-Run from the repository root on Linux with the [build prerequisites](../../README.md#build), Python 3, Bash, `mountpoint`, `fusermount3`, and access to `/dev/fuse`.
+Run from the repository root.
 
 ```sh
 ./examples/fuse-policy/run.sh
 ```
+
+- **Linux** uses the [build prerequisites](../../README.md#build), Python 3, Bash, `mountpoint`, `fusermount3`, and access to `/dev/fuse`.
+- **macOS** uses Docker Desktop. Start Docker Desktop before running the script. It builds and mounts inside a disposable Linux container with access to `/dev/fuse` and mount capability. The container reads the checkout through a read-only bind mount and downloads its build dependencies.
 
 The [script](run.sh) starts the bundled stdio server in a temporary mount and cleans up on exit. It makes no network requests to an MCP server.
 

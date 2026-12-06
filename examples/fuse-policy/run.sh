@@ -4,6 +4,28 @@ set -euo pipefail
 # shellcheck source=examples/fuse.sh
 source "$(dirname -- "$0")/../fuse.sh"
 
+case $(uname -s) in
+    Darwin)
+        if ! command -v docker >/dev/null; then
+            printf 'This demo requires a running Docker Desktop on macOS.\n' >&2
+            exit 1
+        fi
+        exec docker run --rm --device /dev/fuse --cap-add SYS_ADMIN \
+            --mount "type=bind,source=$repo_root,target=/mcpfs,readonly" \
+            --workdir /mcpfs --env CARGO_TARGET_DIR=/tmp/mcpfs-target \
+            rust:1.100-bookworm sh -ec '
+                apt-get update -qq
+                apt-get install -y -qq --no-install-recommends fuse3
+                exec ./examples/fuse-policy/run.sh
+            '
+        ;;
+    Linux) ;;
+    *)
+        printf 'Run this demo on Linux or on macOS with Docker Desktop.\n' >&2
+        exit 1
+        ;;
+esac
+
 mount_demo() {
     exec "$driver" mount stdio:// "$1" \
         --allow-resource 'foo://a/b' \
