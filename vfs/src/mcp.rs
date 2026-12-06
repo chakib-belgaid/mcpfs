@@ -685,6 +685,7 @@ async fn read_skill_tree(
 
 /// Snapshot enumerable names and optionally include concrete URIs from resource templates.
 pub(crate) async fn catalog(
+    label: &str,
     client: &Client,
     extra: &[String],
     policy: &Policy,
@@ -723,12 +724,20 @@ pub(crate) async fn catalog(
     let directory_read =
         skill_settings.and_then(|settings| settings["directoryRead"].as_bool()) == Some(true);
     add_skills(client, &mut paths, &skills, directory_read, policy).await?;
+    let mut advertised_tools = HashSet::with_capacity(tools.len());
+    for desc in &tools {
+        let name = desc["name"].as_str().context("missing tool name")?;
+        advertised_tools.insert(name);
+    }
+    for warning in policy.unmatched_tool_warnings(label, &advertised_tools) {
+        eprintln!("{warning}");
+    }
     for desc in tools {
         let name = desc["name"].as_str().context("missing tool name")?;
         if !policy.allows_tool(name) {
             continue;
         }
-        let entry = paths.tool_entry(name, &desc, helper, policy.tool_budget(name))?;
+        let entry = paths.tool_entry(name, &desc, helper, policy.tool_policy(name))?;
         paths.insert(vec!["tools".into(), component(name)], entry)?;
     }
     Tree::build(paths)
@@ -924,6 +933,7 @@ mod tests {
             let (_server, _lines, uri) = http_fixture(&[]).await;
             let service = connect(&uri, &[], None, &[]).await.unwrap();
             let tree = catalog(
+                "test",
                 service.peer(),
                 &[],
                 &Policy::default(),
@@ -963,6 +973,7 @@ mod tests {
     async fn check_extension_discovery(service: Session) {
         let client = service.peer();
         let tree = catalog(
+            "test",
             client,
             &[],
             &Policy::default(),
@@ -1092,6 +1103,7 @@ mod tests {
                     .await
                     .unwrap();
                 let tree = catalog(
+                    "test",
                     service.peer(),
                     &extra,
                     &Policy::default(),
@@ -1256,6 +1268,7 @@ mod tests {
                 let cmd = server_command(mode);
                 let service = connect("stdio://", &cmd, None, &[]).await.unwrap();
                 let tree = catalog(
+                    "test",
                     service.peer(),
                     &[],
                     &Policy::default(),
@@ -1314,6 +1327,7 @@ mod tests {
         };
         let extra = vec!["param://allowed".into(), "param://denied".into()];
         let mut tree = catalog(
+            "test",
             service.peer(),
             &extra,
             &policy,
@@ -1384,6 +1398,117 @@ mod tests {
         ] {
             assert!(!index.contains(excluded), "leaked {excluded} in search");
         }
+        service.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_allow_and_deny_apply_consistently_across_skill_subtrees() {
+        let log_path = std::env::temp_dir().join(format!(
+            "mcpfs-dir-filter-req-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cmd = server_command("--modern");
+        cmd.push("--request-log".into());
+        cmd.push(log_path.clone().into());
+        let service = connect("stdio://", &cmd, None, &[]).await.unwrap();
+
+        // 1. --deny-resource skill://live hides the whole dynamic skill without walking it.
+        let deny_root = Policy {
+            deny_resources: HashSet::from(["skill://live".into()]),
+            ..Policy::default()
+        };
+        let tree = catalog(
+            "test",
+            service.peer(),
+            &[],
+            &deny_root,
+            Path::new("mcpfs"),
+            Paths::default(),
+        )
+        .await
+        .unwrap();
+        let requests = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!requests.lines().any(|line| line == READ_DIRECTORY));
+        assert!(
+            tree.node(tree.node(ROOT).unwrap().child("skills").unwrap())
+                .unwrap()
+                .child("live")
+                .is_none()
+        );
+
+        // 2. --deny-resource skill://live/refs keeps SKILL.md and hides refs/ and refs/today.
+        let deny_subdir = Policy {
+            deny_resources: HashSet::from(["skill://live/refs".into()]),
+            ..Policy::default()
+        };
+        let mut tree = catalog(
+            "test",
+            service.peer(),
+            &[],
+            &deny_subdir,
+            Path::new("mcpfs"),
+            Paths::default(),
+        )
+        .await
+        .unwrap();
+        tree.add_search(Path::new("mcpfs")).unwrap();
+        let live = tree
+            .node(tree.node(ROOT).unwrap().child("skills").unwrap())
+            .unwrap()
+            .child("live")
+            .and_then(|ino| tree.node(ino))
+            .unwrap();
+        assert_eq!(
+            live.children
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["SKILL.md"]
+        );
+        let Kind::Search(index) = &tree
+            .node(tree.node(ROOT).unwrap().child("search").unwrap())
+            .unwrap()
+            .entry
+            .kind
+        else {
+            panic!("expected search script");
+        };
+        let index = std::str::from_utf8(index).unwrap();
+        assert!(!index.contains("today"));
+
+        // 3. --allow-resource skill://live walks the tree and exposes SKILL.md and refs/today.
+        let allow_root = Policy {
+            allow_resources: HashSet::from(["skill://live".into()]),
+            ..Policy::default()
+        };
+        let tree = catalog(
+            "test",
+            service.peer(),
+            &[],
+            &allow_root,
+            Path::new("mcpfs"),
+            Paths::default(),
+        )
+        .await
+        .unwrap();
+        let today = ["skills", "live", "refs", "today"]
+            .iter()
+            .fold(tree.node(ROOT).unwrap(), |node, part| {
+                tree.node(node.child(part).unwrap()).unwrap()
+            });
+        assert_eq!(today.entry.attrs[MIME], b"text/plain");
+        assert!(
+            tree.node(tree.node(ROOT).unwrap().child("skills").unwrap())
+                .unwrap()
+                .child("org")
+                .is_none()
+        );
+
+        let _ = std::fs::remove_file(&log_path);
         service.cancel().await.unwrap();
     }
 }

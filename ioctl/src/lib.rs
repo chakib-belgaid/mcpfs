@@ -523,6 +523,7 @@ mod tests {
         };
 
         // Inspect-only via --no-exec-tool and --read-only-tools.
+        let remaining_attr = std::ffi::OsStr::new("user.mcp.remaining_calls");
         for path in [
             &["tools", "alpha:lookup"][..],
             &["alpha", "tools", "lookup"][..],
@@ -530,6 +531,12 @@ mod tests {
         ] {
             let ino = lookup_path(path);
             assert_eq!(vfs.attr(ino, None).unwrap().perm, 0o400);
+            assert_eq!(vfs.getxattr(ino, remaining_attr), Err(FsError::NoAttribute));
+            assert!(
+                !vfs.listxattr(ino)
+                    .unwrap()
+                    .contains(&"user.mcp.remaining_calls")
+            );
             assert!(
                 vfs.getxattr(ino, std::ffi::OsStr::new("user.mcp.input_schema"))
                     .is_ok()
@@ -558,11 +565,32 @@ mod tests {
             ioctls.release(&vfs, ino, opened.fh);
         }
 
+        // Unlimited tools omit user.mcp.remaining_calls; budgeted tools expose it dynamically.
+        let unlimited = lookup_path(&["tools", "alpha:rpc_error"]);
+        assert_eq!(
+            vfs.getxattr(unlimited, remaining_attr),
+            Err(FsError::NoAttribute)
+        );
+        assert!(
+            !vfs.listxattr(unlimited)
+                .unwrap()
+                .contains(&"user.mcp.remaining_calls")
+        );
+
         // Merged and server-scoped paths share the same budgeted inode.
         let do_stuff = lookup_path(&["tools", "alpha:do_stuff"]);
         let server_do_stuff = lookup_path(&["alpha", "tools", "do_stuff"]);
         assert_eq!(do_stuff, server_do_stuff);
         assert_eq!(vfs.attr(do_stuff, None).unwrap().perm, 0o500);
+        assert_eq!(
+            vfs.getxattr(do_stuff, remaining_attr).unwrap().as_ref(),
+            b"1"
+        );
+        assert!(
+            vfs.listxattr(do_stuff)
+                .unwrap()
+                .contains(&"user.mcp.remaining_calls")
+        );
 
         // Malformed JSON returns EINVAL without consuming the single call slot.
         let bad = vfs.open(do_stuff).await.unwrap();
@@ -575,6 +603,10 @@ mod tests {
         };
         assert_eq!(bad_run.execute(&vfs).await, Err(libc::EINVAL));
         assert_eq!(vfs.attr(do_stuff, None).unwrap().perm, 0o500);
+        assert_eq!(
+            vfs.getxattr(do_stuff, remaining_attr).unwrap().as_ref(),
+            b"1"
+        );
         ioctls.release(&vfs, do_stuff, bad.fh);
 
         // Two handles prepare concurrently against remaining == 1; exactly one wins on execute.
@@ -601,8 +633,14 @@ mod tests {
             while !gate.join("started").exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            // While the winning call is in flight, perm is already 0o400.
+            // While the winning call is in flight, perm is already 0o400 and remaining_calls is 0.
             assert_eq!(vfs.attr(server_do_stuff, None).unwrap().perm, 0o400);
+            assert_eq!(
+                vfs.getxattr(server_do_stuff, remaining_attr)
+                    .unwrap()
+                    .as_ref(),
+                b"0"
+            );
             std::fs::File::create(gate.join("release")).unwrap();
         };
         let (r1, r2, ()) = tokio::join!(run1.execute(&vfs), run2.execute(&vfs), release_gate);
@@ -613,6 +651,15 @@ mod tests {
         };
         assert_eq!(results, (Ok(RUN_SUCCEEDED), Err(libc::EACCES)));
         assert_eq!(vfs.attr(do_stuff, None).unwrap().perm, 0o400);
+        assert_eq!(
+            vfs.getxattr(do_stuff, remaining_attr).unwrap().as_ref(),
+            b"0"
+        );
+        assert!(
+            vfs.listxattr(do_stuff)
+                .unwrap()
+                .contains(&"user.mcp.remaining_calls")
+        );
 
         // NEXT still drains the N-th call's output after 0 calls remain.
         let Prepared::Reply(chunk) = ioctls

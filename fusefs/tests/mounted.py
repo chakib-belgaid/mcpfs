@@ -439,20 +439,28 @@ def main():
                 "do_stuff=1",
                 "--allow-resource",
                 "foo://a/b/c",
+                "--allow-resource",
+                "skill://live",
+                "--deny-resource",
+                "skill://live/refs",
             ),
         ) as root:
             assert sorted(os.listdir(root / "tools")) == ["do_stuff", "lookup"]
-            assert not (root / "skills").exists()
+            assert os.listdir(root / "skills/live") == ["SKILL.md"]
             assert run_search(root, "bad/tool") == []
+            assert run_search(root, "today") == []
             inspect_tool = root / "tools/lookup"
             assert not os.access(inspect_tool, os.X_OK)
+            assert "user.mcp.remaining_calls" not in os.listxattr(inspect_tool)
             assert inspect_tool.read_bytes().startswith(b"#!/bin/bash\n")
             denied = subprocess.run(
                 [sys.argv[1], "invoke", inspect_tool, "{}"], capture_output=True, text=True
             )
             assert denied.returncode != 0
             budgeted = root / "tools/do_stuff"
+            assert os.getxattr(budgeted, "user.mcp.remaining_calls") == b"1"
             assert invoke(budgeted, {"foo": 5}) == {"foo": 5}
+            assert os.getxattr(budgeted, "user.mcp.remaining_calls") == b"0"
             exhausted = subprocess.run(
                 [sys.argv[1], "invoke", budgeted, "{}"], capture_output=True, text=True
             )

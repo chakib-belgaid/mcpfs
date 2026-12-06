@@ -9,6 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::catalog_budget::CatalogBudget;
+use crate::session::ToolPolicy;
 
 pub(crate) const ROOT: u64 = 1;
 pub(crate) const MIME: &str = "user.mcp.mime_type";
@@ -16,6 +17,7 @@ pub(crate) const URI: &str = "user.mcp.uri";
 pub(crate) const NAME: &str = "user.mcp.name";
 pub(crate) const DESCRIPTION: &str = "user.mcp.description";
 pub(crate) const FRONTMATTER: &str = "user.mcp.frontmatter";
+pub(crate) const REMAINING_CALLS: &str = "user.mcp.remaining_calls";
 pub(crate) const NAMESPACES: [&str; 3] = ["tools", "resources", "skills"];
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -26,22 +28,48 @@ pub(crate) struct Resource {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) enum ToolAccess {
+    Unlimited,
+    InspectOnly,
+    Budget(Arc<AtomicU64>),
+}
+
+impl ToolAccess {
+    fn from_policy(policy: ToolPolicy) -> Self {
+        match policy {
+            ToolPolicy::Unlimited => Self::Unlimited,
+            ToolPolicy::InspectOnly => Self::InspectOnly,
+            ToolPolicy::Budget(limit) => Self::Budget(Arc::new(AtomicU64::new(limit))),
+        }
+    }
+
+    pub(crate) fn remaining_calls(&self) -> Option<u64> {
+        match self {
+            Self::Budget(remaining) => Some(remaining.load(Ordering::Acquire)),
+            Self::Unlimited | Self::InspectOnly => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct Tool {
     pub(crate) name: String,
     pub(crate) script: Arc<[u8]>,
-    pub(crate) remaining_calls: Option<Arc<AtomicU64>>,
+    pub(crate) access: ToolAccess,
 }
 
 impl Tool {
     pub(crate) fn can_execute(&self) -> bool {
-        self.remaining_calls
-            .as_ref()
-            .is_none_or(|remaining| remaining.load(Ordering::Acquire) > 0)
+        match &self.access {
+            ToolAccess::Unlimited => true,
+            ToolAccess::InspectOnly => false,
+            ToolAccess::Budget(remaining) => remaining.load(Ordering::Acquire) > 0,
+        }
     }
 
     pub(crate) fn reserve_call(&self) -> bool {
-        let Some(remaining) = &self.remaining_calls else {
-            return true;
+        let ToolAccess::Budget(remaining) = &self.access else {
+            return self.can_execute();
         };
         let mut current = remaining.load(Ordering::Acquire);
         while let Some(next) = current.checked_sub(1) {
@@ -115,10 +143,10 @@ impl Entry {
             Kind::Tool(tool) => {
                 tool.name.capacity()
                     + tool.script.len()
-                    + tool
-                        .remaining_calls
-                        .as_ref()
-                        .map_or(0, |_| size_of::<AtomicU64>())
+                    + match tool.access {
+                        ToolAccess::Budget(_) => size_of::<AtomicU64>(),
+                        ToolAccess::Unlimited | ToolAccess::InspectOnly => 0,
+                    }
             }
             Kind::Search(bytes) => bytes.len(),
         };
@@ -250,7 +278,7 @@ impl Paths {
         name: &str,
         desc: &Value,
         executable: &Path,
-        budget: Option<u64>,
+        policy: ToolPolicy,
     ) -> Result<Entry> {
         // Help and option rendering have per-tool bounds. The helper path is
         // the one caller-supplied part without such a limit.
@@ -278,7 +306,7 @@ impl Paths {
             kind: Kind::Tool(Tool {
                 name: name.into(),
                 script: crate::tool::script(executable, name, desc).into(),
-                remaining_calls: budget.map(|n| Arc::new(AtomicU64::new(n))),
+                access: ToolAccess::from_policy(policy),
             }),
             attrs,
             size: 0,
@@ -728,7 +756,9 @@ mod tests {
         let helper = Path::new("mcpfs");
         let name = "lookup";
         let desc = json!({"inputSchema": {"type": "object"}, "description": "Find a record"});
-        let entry = paths.tool_entry(name, &desc, helper, None).unwrap();
+        let entry = paths
+            .tool_entry(name, &desc, helper, ToolPolicy::Unlimited)
+            .unwrap();
         let Kind::Tool(tool) = &entry.kind else {
             unreachable!()
         };

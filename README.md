@@ -77,10 +77,10 @@ The example exposes `docs/tools/` and the namespaces provided by `local/`. The m
 
 Each server accepts mount-time discovery filters and tool execution limits on both `mcpfs-fusefs` and `mcpfs-virtiofs`:
 
-- `--allow-tool NAME` and `--deny-tool NAME` include or exclude advertised tools by exact name (`--deny-tool` overrides `--allow-tool`).
-- `--allow-resource URI` and `--deny-resource URI` include or exclude resource and skill-file URIs (`--deny-resource` overrides `--allow-resource`). Excluded entries are omitted from directory listings, lookups, extended attributes, and `search`.
-- `--read-only-tools` and `--no-exec-tool NAME` expose matching tools with mode `0400` (`r--`) and reject invocation ioctls with `EACCES`. Direct execution (`./tool --help`) fails without `+x`; read the script text, inspect `user.mcp.input_schema`, or run `bash PATH --help` instead.
-- `--max-tool-calls N` sets a default per-tool invocation budget for the server, and `--max-tool-calls NAME=N` sets the budget for `NAME` (`--read-only-tools` and `--no-exec-tool` still force `0`). Once `0` calls remain, the inode transitions from `0500` to `0400` and subsequent invocations return `EACCES`.
+- `--allow-tool NAME` and `--deny-tool NAME` include or exclude advertised tools by exact name (`--deny-tool` overrides `--allow-tool`). Tool names in `--allow-tool`, `--deny-tool`, `--no-exec-tool`, or `--max-tool-calls NAME=N` that match no advertised tool emit a warning on stderr at mount time.
+- `--allow-resource URI` and `--deny-resource URI` include or exclude a resource or skill URI and any `/`-delimited descendants beneath it (`--deny-resource` overrides `--allow-resource`). Excluded entries are omitted from directory listings, lookups, extended attributes, and `search`.
+- `--read-only-tools` and `--no-exec-tool NAME` expose matching tools with mode `0400` (`r--`), omit `user.mcp.remaining_calls`, and reject invocation ioctls with `EACCES`. Direct execution (`./tool --help`) fails without `+x`; read the script text, inspect `user.mcp.input_schema`, or run `bash PATH --help` instead.
+- `--max-tool-calls N` sets a default per-tool invocation budget for the server, and `--max-tool-calls NAME=N` sets the budget for `NAME` (`--read-only-tools` and `--no-exec-tool` still force inspect-only mode). Budgeted tools expose their remaining count via `user.mcp.remaining_calls`. Once `0` calls remain, the inode transitions from `0500` to `0400`, `user.mcp.remaining_calls` reads `0`, and subsequent invocations return `EACCES`.
 
 ## Serve a virtio-fs share
 
@@ -190,6 +190,7 @@ Every tool invocation sends a separate MCP request. A tool call clears its serve
 | `user.mcp.mime_type` | Advertised MIME, updated by a read response when supplied |
 | `user.mcp.name`, `user.mcp.description` | Advertised tool or resource name and optional description |
 | `user.mcp.input_schema`, `user.mcp.output_schema` | JSON schemas; output schema when advertised |
+| `user.mcp.remaining_calls` | Remaining invocations on budgeted tools (`0` when exhausted; absent otherwise) |
 | `user.mcp.frontmatter`, `user.mcp.digest` | Advertised skill entry metadata and per-file digest, where supplied |
 
 `getfattr -d -m '^user\.mcp\.' PATH` lists metadata. Linux limits individual xattrs to 64 KiB.

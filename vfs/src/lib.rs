@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::cache::{Cache, FetchTime};
-use crate::tree::{Kind, MIME, Node, Tree};
+use crate::tree::{Kind, MIME, Node, REMAINING_CALLS, Tree};
 
 pub use search::run as search_script;
 pub use session::{Server, Sessions, parse_mount};
@@ -439,6 +439,12 @@ impl Vfs {
 
     pub fn getxattr(&self, ino: u64, name: &OsStr) -> Result<Cow<'_, [u8]>, FsError> {
         let node = self.node(ino)?;
+        if name == REMAINING_CALLS
+            && let Kind::Tool(tool) = &node.entry.kind
+            && let Some(remaining) = tool.access.remaining_calls()
+        {
+            return Ok(Cow::Owned(remaining.to_string().into_bytes()));
+        }
         if name == MIME
             && let Some(mime) = self
                 .handles
@@ -459,6 +465,12 @@ impl Vfs {
     pub fn listxattr(&self, ino: u64) -> Result<Vec<&'static str>, FsError> {
         let node = self.node(ino)?;
         let mut names: Vec<_> = node.entry.attrs.keys().copied().collect();
+        if let Kind::Tool(tool) = &node.entry.kind
+            && tool.access.remaining_calls().is_some()
+        {
+            names.push(REMAINING_CALLS);
+            names.sort_unstable();
+        }
         if !node.entry.attrs.contains_key(MIME)
             && self
                 .handles
@@ -469,6 +481,7 @@ impl Vfs {
                 .is_some_and(|entry| entry.mime.is_some())
         {
             names.push(MIME);
+            names.sort_unstable();
         }
         Ok(names)
     }

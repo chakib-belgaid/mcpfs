@@ -11,6 +11,26 @@ use crate::{mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ToolPolicy {
+    #[default]
+    Unlimited,
+    InspectOnly,
+    Budget(u64),
+}
+
+fn uri_matches(rule: &str, uri: &str) -> bool {
+    let rule = if rule.ends_with("://") {
+        rule
+    } else {
+        rule.strip_suffix('/').unwrap_or(rule)
+    };
+    uri == rule
+        || uri
+            .strip_prefix(rule)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Policy {
     pub(crate) allow_tools: HashSet<String>,
@@ -29,30 +49,83 @@ impl Policy {
             && (self.allow_tools.is_empty() || self.allow_tools.contains(name))
     }
 
+    fn is_resource_denied(&self, uri: &str) -> bool {
+        self.deny_resources
+            .iter()
+            .any(|rule| uri_matches(rule, uri))
+    }
+
     pub(crate) fn allows_resource(&self, uri: &str) -> bool {
-        !self.deny_resources.contains(uri)
-            && (self.allow_resources.is_empty() || self.allow_resources.contains(uri))
+        !self.is_resource_denied(uri)
+            && (self.allow_resources.is_empty()
+                || self
+                    .allow_resources
+                    .iter()
+                    .any(|rule| uri_matches(rule, uri)))
     }
 
     pub(crate) fn allows_resource_under(&self, dir_uri: &str) -> bool {
+        if self.is_resource_denied(dir_uri) {
+            return false;
+        }
         if self.allow_resources.is_empty() {
             return true;
         }
-        let prefix = format!("{dir_uri}/");
-        self.allow_resources
-            .iter()
-            .any(|allowed| allowed == dir_uri || allowed.starts_with(&prefix))
+        self.allow_resources.iter().any(|rule| {
+            !self.is_resource_denied(rule)
+                && (uri_matches(rule, dir_uri) || uri_matches(dir_uri, rule))
+        })
     }
 
-    pub(crate) fn tool_budget(&self, name: &str) -> Option<u64> {
+    pub(crate) fn tool_policy(&self, name: &str) -> ToolPolicy {
         if self.read_only_tools || self.no_exec_tools.contains(name) {
-            Some(0)
+            ToolPolicy::InspectOnly
+        } else if let Some(&limit) = self
+            .tool_call_limits
+            .get(name)
+            .or(self.default_tool_calls.as_ref())
+        {
+            ToolPolicy::Budget(limit)
         } else {
-            self.tool_call_limits
-                .get(name)
-                .copied()
-                .or(self.default_tool_calls)
+            ToolPolicy::Unlimited
         }
+    }
+
+    pub(crate) fn unmatched_tool_warnings(
+        &self,
+        label: &str,
+        advertised: &HashSet<&str>,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let mut check = |flag: &str, names: Vec<&str>| {
+            let mut missing: Vec<_> = names
+                .into_iter()
+                .filter(|name| !advertised.contains(name))
+                .collect();
+            missing.sort_unstable();
+            for name in missing {
+                warnings.push(format!(
+                    "mcpfs: {label}: {flag} '{name}' matched no advertised tool"
+                ));
+            }
+        };
+        check(
+            "--allow-tool",
+            self.allow_tools.iter().map(String::as_str).collect(),
+        );
+        check(
+            "--deny-tool",
+            self.deny_tools.iter().map(String::as_str).collect(),
+        );
+        check(
+            "--no-exec-tool",
+            self.no_exec_tools.iter().map(String::as_str).collect(),
+        );
+        check(
+            "--max-tool-calls",
+            self.tool_call_limits.keys().map(String::as_str).collect(),
+        );
+        warnings
     }
 }
 
@@ -267,6 +340,7 @@ async fn start_server(
         tokio::time::timeout(
             mcp::TIMEOUT,
             mcp::catalog(
+                label,
                 service.peer(),
                 &server.resources,
                 &server.policy,
@@ -561,17 +635,45 @@ mod tests {
         assert!(!alpha.policy.allows_tool("secret"));
         assert!(!alpha.policy.allows_tool("other"));
         assert!(alpha.policy.allows_resource("foo://a/b/c"));
+        assert!(alpha.policy.allows_resource("foo://a/b/c/nested"));
+        assert!(!alpha.policy.allows_resource("foo://a/b/c2"));
         assert!(!alpha.policy.allows_resource("foo://a/private"));
+        assert!(!alpha.policy.allows_resource("foo://a/private/secret"));
         assert!(!alpha.policy.allows_resource("foo://a/other"));
         assert!(alpha.policy.allows_resource_under("foo://a"));
+        assert!(!alpha.policy.allows_resource_under("foo://a/private"));
         assert!(!alpha.policy.allows_resource_under("skill://live"));
-        assert_eq!(alpha.policy.tool_budget("do_stuff"), Some(2));
-        assert_eq!(alpha.policy.tool_budget("a=b"), Some(3));
-        assert_eq!(alpha.policy.tool_budget("other"), Some(5));
-        assert_eq!(alpha.policy.tool_budget("inspect"), Some(0));
+        assert_eq!(alpha.policy.tool_policy("do_stuff"), ToolPolicy::Budget(2));
+        assert_eq!(alpha.policy.tool_policy("a=b"), ToolPolicy::Budget(3));
+        assert_eq!(alpha.policy.tool_policy("other"), ToolPolicy::Budget(5));
+        assert_eq!(alpha.policy.tool_policy("inspect"), ToolPolicy::InspectOnly);
+
+        let advertised = HashSet::from(["do_stuff", "secret"]);
+        assert_eq!(
+            alpha.policy.unmatched_tool_warnings("alpha", &advertised),
+            [
+                "mcpfs: alpha: --no-exec-tool 'inspect' matched no advertised tool",
+                "mcpfs: alpha: --max-tool-calls 'a=b' matched no advertised tool",
+                "mcpfs: alpha: --max-tool-calls 'inspect' matched no advertised tool",
+            ]
+        );
 
         assert!(beta.policy.allows_tool("anything"));
-        assert_eq!(beta.policy.tool_budget("anything"), Some(0));
+        assert_eq!(beta.policy.tool_policy("anything"), ToolPolicy::InspectOnly);
+
+        // Trailing slashes match the directory itself and its descendants, not sibling prefixes.
+        let dir_policy = Policy {
+            allow_resources: HashSet::from(["skill://live/".into()]),
+            deny_resources: HashSet::from(["skill://live/refs/".into()]),
+            ..Policy::default()
+        };
+        assert!(dir_policy.allows_resource("skill://live"));
+        assert!(dir_policy.allows_resource("skill://live/SKILL.md"));
+        assert!(!dir_policy.allows_resource("skill://lively/SKILL.md"));
+        assert!(!dir_policy.allows_resource("skill://live/refs"));
+        assert!(!dir_policy.allows_resource("skill://live/refs/today"));
+        assert!(dir_policy.allows_resource_under("skill://live"));
+        assert!(!dir_policy.allows_resource_under("skill://live/refs"));
 
         for (bad_args, expected) in [
             (

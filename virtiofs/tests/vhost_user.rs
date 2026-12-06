@@ -103,23 +103,30 @@ impl Drop for Daemon {
 }
 
 fn start_daemon(socket: &Path, gate: &Path) -> Result<Daemon> {
-    start_daemon_with_options(socket, gate, &[])
+    start_daemon_with(socket, gate, &[], false)
 }
 
-fn start_daemon_with_options(socket: &Path, gate: &Path, options: &[&str]) -> Result<Daemon> {
+fn start_daemon_with(
+    socket: &Path,
+    gate: &Path,
+    options: &[&str],
+    pipe_stderr: bool,
+) -> Result<Daemon> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mcpfs-virtiofs"));
+    cmd.args(["--guest-helper", HELPER, "stdio://"])
+        .arg(socket)
+        .args(options)
+        .args(["--", "python3"])
+        .arg(fixture)
+        .arg("--hold-tool")
+        .arg(gate)
+        .arg("--large-resource");
+    if pipe_stderr {
+        cmd.stderr(std::process::Stdio::piped());
+    }
     Ok(Daemon(
-        Command::new(env!("CARGO_BIN_EXE_mcpfs-virtiofs"))
-            .args(["--guest-helper", HELPER, "stdio://"])
-            .arg(socket)
-            .args(options)
-            .args(["--", "python3"])
-            .arg(fixture)
-            .arg("--hold-tool")
-            .arg(gate)
-            .arg("--large-resource")
-            .spawn()
-            .context("starting the virtio-fs daemon")?,
+        cmd.spawn().context("starting the virtio-fs daemon")?,
     ))
 }
 
@@ -720,7 +727,7 @@ fn virtiofs_enforces_catalog_filters_inspect_only_tools_and_call_budgets() -> Re
         .tempdir_in("/tmp")?;
     let socket = directory.path().join("device.sock");
     std::fs::File::create(directory.path().join("release"))?;
-    let mut daemon = start_daemon_with_options(
+    let mut daemon = start_daemon_with(
         &socket,
         directory.path(),
         &[
@@ -734,6 +741,8 @@ fn virtiofs_enforces_catalog_filters_inspect_only_tools_and_call_budgets() -> Re
             "fail",
             "--no-exec-tool",
             "lookup",
+            "--no-exec-tool",
+            "delete_fil",
             "--max-tool-calls",
             "do_stuff=1",
             "--allow-resource",
@@ -742,19 +751,22 @@ fn virtiofs_enforces_catalog_filters_inspect_only_tools_and_call_budgets() -> Re
             "foo://a/blob",
             "--deny-resource",
             "foo://a/blob",
+            "--allow-resource",
+            "skill://live",
+            "--deny-resource",
+            "skill://live/refs",
         ],
+        true,
     )?;
     let mut guest = Guest::new(daemon.connect(&socket)?)?;
     guest.init()?;
 
-    // Root omits skills/ when all skills are filtered out.
-    let root_fh = guest.open(Opcode::Opendir, ROOT)?;
-    let root_listing = guest.read(Opcode::Readdir, ROOT, root_fh, 0, 4096)?;
-    assert_eq!(
-        names(&root_listing)?,
-        [".", "..", "resources", "search", "tools"]
-    );
-    guest.release(Opcode::Releasedir, ROOT, root_fh)?;
+    // skill://live is allowed while skill://live/refs and its children are denied.
+    let live_dir = guest.lookup(ROOT, &["skills", "live"])?.nodeid;
+    let live_fh = guest.open(Opcode::Opendir, live_dir)?;
+    let live_listing = guest.read(Opcode::Readdir, live_dir, live_fh, 0, 4096)?;
+    assert_eq!(names(&live_listing)?, [".", "..", "SKILL.md"]);
+    guest.release(Opcode::Releasedir, live_dir, live_fh)?;
 
     let tools_dir = guest.lookup(ROOT, &["tools"])?.nodeid;
     let tools_fh = guest.open(Opcode::Opendir, tools_dir)?;
@@ -766,6 +778,8 @@ fn virtiofs_enforces_catalog_filters_inspect_only_tools_and_call_budgets() -> Re
         &["tools", "fail"][..],
         &["tools", "bad%2Ftool"],
         &["resources", "foo", "a", "blob"],
+        &["skills", "live", "refs"],
+        &["skills", "org"],
     ] {
         let err = guest.lookup(ROOT, excluded).unwrap_err();
         assert_eq!(
@@ -782,14 +796,32 @@ fn virtiofs_enforces_catalog_filters_inspect_only_tools_and_call_budgets() -> Re
     assert!(search_text.contains("tools/do_stuff"));
     assert!(search_text.contains("tools/lookup"));
     assert!(search_text.contains("resources/foo/a/b/c"));
-    for hidden in ["fail", "bad%2Ftool", "blob", "demo"] {
+    assert!(search_text.contains("skills/live/SKILL.md"));
+    for hidden in ["fail", "bad%2Ftool", "blob", "demo", "today"] {
         assert!(!search_text.contains(hidden), "search leaked {hidden}");
     }
     guest.release(Opcode::Release, search, search_fh)?;
 
-    // Inspect-only tool (0o400): readable + schema xattr, X_OK and APPEND/RUN rejected as uid 0.
+    let mut remaining_xattr = GetxattrIn {
+        size: 64,
+        ..Default::default()
+    }
+    .as_slice()
+    .to_vec();
+    remaining_xattr.extend_from_slice(b"user.mcp.remaining_calls\0");
+
+    // Inspect-only tool (0o400): readable + schema xattr, no remaining_calls xattr, X_OK and APPEND/RUN rejected.
     let inspect = guest.lookup(ROOT, &["tools", "lookup"])?;
     assert_eq!(inspect.attr.mode & 0o777, 0o400);
+    let no_budget_err = guest
+        .send(Opcode::Getxattr, inspect.nodeid, &remaining_xattr)
+        .unwrap_err();
+    assert_eq!(
+        no_budget_err
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error),
+        Some(libc::ENODATA)
+    );
     guest.send(
         Opcode::Access,
         inspect.nodeid,
@@ -851,9 +883,13 @@ fn virtiofs_enforces_catalog_filters_inspect_only_tools_and_call_budgets() -> Re
     }
     guest.release(Opcode::Release, inspect.nodeid, inspect_fh)?;
 
-    // Budgeted tool (N=1): starts 0o500, transitions to 0o400 after RUN, NEXT drains, 2nd call EACCES.
+    // Budgeted tool (N=1): starts 0o500 with remaining_calls=1, transitions to 0o400 and 0 after RUN.
     let budgeted = guest.lookup(ROOT, &["tools", "do_stuff"])?;
     assert_eq!(budgeted.attr.mode & 0o777, 0o500);
+    assert_eq!(
+        guest.send(Opcode::Getxattr, budgeted.nodeid, &remaining_xattr)?,
+        b"1"
+    );
     guest.send(
         Opcode::Access,
         budgeted.nodeid,
@@ -876,6 +912,10 @@ fn virtiofs_enforces_catalog_filters_inspect_only_tools_and_call_budgets() -> Re
         GetattrIn::default().as_slice(),
     )?)?;
     assert_eq!(after_attr.attr.mode & 0o777, 0o400);
+    assert_eq!(
+        guest.send(Opcode::Getxattr, budgeted.nodeid, &remaining_xattr)?,
+        b"0"
+    );
     let exec_after = guest
         .send(
             Opcode::Access,
@@ -915,5 +955,12 @@ fn virtiofs_enforces_catalog_filters_inspect_only_tools_and_call_budgets() -> Re
     guest.release(Opcode::Release, budgeted.nodeid, fh2)?;
 
     drop(guest);
-    daemon.wait_for_disconnect()
+    daemon.wait_for_disconnect()?;
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut daemon.0.stderr.take().unwrap(), &mut stderr)?;
+    assert!(
+        stderr.contains("--no-exec-tool 'delete_fil' matched no advertised tool"),
+        "missing unmatched tool warning in stderr: {stderr}"
+    );
+    Ok(())
 }
