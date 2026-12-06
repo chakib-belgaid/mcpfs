@@ -177,6 +177,31 @@ impl<'a> ResourceDiscovery<'a> {
     }
 }
 
+fn value_option(arg: &str) -> Option<(&str, Option<&str>)> {
+    let (flag, value) = arg
+        .split_once('=')
+        .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+    matches!(
+        flag,
+        "--resource"
+            | "--allow-tool"
+            | "--deny-tool"
+            | "--allow-resource"
+            | "--deny-resource"
+            | "--no-exec-tool"
+            | "--max-tool-calls"
+            | "--bearer-token-env"
+    )
+    .then_some((flag, value))
+}
+
+fn is_mount_option(arg: &OsStr) -> bool {
+    arg.to_str().is_some_and(|arg| {
+        matches!(arg, "--" | "--command" | "--server" | "--read-only-tools")
+            || value_option(arg).is_some()
+    })
+}
+
 fn utf8_value<'a>(flag: &str, value: &'a OsStr) -> Result<&'a str> {
     let text = value
         .to_str()
@@ -206,54 +231,74 @@ impl Server {
             token_env: None,
             command: Vec::new(),
         };
-        while !options.is_empty() {
-            match options {
-                [flag, value, tail @ ..] if flag == "--resource" => {
+        while let Some((arg, tail)) = options.split_first() {
+            if arg == command_flag {
+                ensure!(
+                    !tail.is_empty() || server.name.is_none(),
+                    "--command requires a program"
+                );
+                server.command = tail.to_vec();
+                break;
+            }
+            if arg == "--read-only-tools" {
+                server.policy.read_only_tools = true;
+                options = tail;
+                continue;
+            }
+
+            let (flag, inline_value) = arg
+                .to_str()
+                .and_then(value_option)
+                .context("expected MCP server options")?;
+            let value = if let Some(value) = inline_value {
+                options = tail;
+                OsStr::new(value)
+            } else {
+                let (value, rest) = tail
+                    .split_first()
+                    .filter(|(value, _)| !is_mount_option(value))
+                    .with_context(|| format!("{flag} requires a value"))?;
+                options = rest;
+                value.as_os_str()
+            };
+
+            match flag {
+                "--resource" => {
                     let resource = value.to_str().context("resource URI must be UTF-8")?;
                     server.resources.push(resource.into());
-                    options = tail;
                 }
-                [flag, value, tail @ ..] if flag == "--allow-tool" => {
+                "--allow-tool" => {
                     server
                         .policy
                         .allow_tools
-                        .insert(utf8_value("--allow-tool", value)?.into());
-                    options = tail;
+                        .insert(utf8_value(flag, value)?.into());
                 }
-                [flag, value, tail @ ..] if flag == "--deny-tool" => {
+                "--deny-tool" => {
                     server
                         .policy
                         .deny_tools
-                        .insert(utf8_value("--deny-tool", value)?.into());
-                    options = tail;
+                        .insert(utf8_value(flag, value)?.into());
                 }
-                [flag, value, tail @ ..] if flag == "--allow-resource" => {
+                "--allow-resource" => {
                     server
                         .policy
                         .allow_resources
-                        .insert(utf8_value("--allow-resource", value)?.into());
-                    options = tail;
+                        .insert(utf8_value(flag, value)?.into());
                 }
-                [flag, value, tail @ ..] if flag == "--deny-resource" => {
+                "--deny-resource" => {
                     server
                         .policy
                         .deny_resources
-                        .insert(utf8_value("--deny-resource", value)?.into());
-                    options = tail;
+                        .insert(utf8_value(flag, value)?.into());
                 }
-                [flag, tail @ ..] if flag == "--read-only-tools" => {
-                    server.policy.read_only_tools = true;
-                    options = tail;
-                }
-                [flag, value, tail @ ..] if flag == "--no-exec-tool" => {
+                "--no-exec-tool" => {
                     server
                         .policy
                         .no_exec_tools
-                        .insert(utf8_value("--no-exec-tool", value)?.into());
-                    options = tail;
+                        .insert(utf8_value(flag, value)?.into());
                 }
-                [flag, value, tail @ ..] if flag == "--max-tool-calls" => {
-                    let spec = utf8_value("--max-tool-calls", value)?;
+                "--max-tool-calls" => {
+                    let spec = utf8_value(flag, value)?;
                     if let Some((tool_name, count)) = spec.rsplit_once('=') {
                         ensure!(!tool_name.is_empty(), "invalid --max-tool-calls tool name");
                         let limit: u64 = count.parse().context("invalid --max-tool-calls count")?;
@@ -273,11 +318,8 @@ impl Server {
                         let limit: u64 = spec.parse().context("invalid --max-tool-calls count")?;
                         server.policy.default_tool_calls = Some(limit);
                     }
-                    options = tail;
                 }
-                [flag, value, tail @ ..]
-                    if flag == "--bearer-token-env" && server.name.is_some() =>
-                {
+                "--bearer-token-env" if server.name.is_some() => {
                     ensure!(
                         server.uri != "stdio://",
                         "--bearer-token-env is only valid for HTTP servers"
@@ -291,15 +333,6 @@ impl Server {
                         "invalid bearer token environment variable name"
                     );
                     server.token_env = Some(env.into());
-                    options = tail;
-                }
-                [flag, command @ ..] if flag == command_flag => {
-                    ensure!(
-                        !command.is_empty() || server.name.is_none(),
-                        "--command requires a program"
-                    );
-                    server.command = command.to_vec();
-                    break;
                 }
                 _ => bail!("expected MCP server options"),
             }
@@ -561,6 +594,76 @@ mod tests {
         assert!(policy.allows_resource_under("skill://live/refs"));
         assert!(policy.allows_resource("skill://live/refs/today"));
         assert!(!policy.allows_resource("skill://live/refs//private"));
+    }
+
+    #[test]
+    fn mount_value_options_reject_a_missing_value_before_another_option() {
+        for (flag, next) in [
+            ("--deny-tool", Some("--read-only-tools")),
+            ("--allow-tool", Some("--deny-tool")),
+            ("--allow-resource", Some("--deny-resource=skill://")),
+            ("--deny-resource", Some("--command")),
+            ("--no-exec-tool", Some("--")),
+            ("--max-tool-calls", None),
+            ("--resource", Some("--read-only-tools")),
+        ] {
+            let args: Vec<OsString> = ["https://example.com/mcp", "/mount", flag]
+                .into_iter()
+                .chain(next)
+                .map(OsString::from)
+                .collect();
+            let error = parse_mount(&args).err().expect("missing option value");
+            assert_eq!(error.to_string(), format!("{flag} requires a value"));
+        }
+
+        let args = [
+            "/mount",
+            "--server",
+            "alpha",
+            "https://example.com/mcp",
+            "--bearer-token-env",
+            "--server",
+            "beta",
+            "https://example.org/mcp",
+        ]
+        .map(OsString::from);
+        let error = parse_mount(&args)
+            .err()
+            .expect("missing token environment variable");
+        assert_eq!(error.to_string(), "--bearer-token-env requires a value");
+    }
+
+    #[test]
+    fn mount_value_options_accept_explicit_flag_names_and_preserve_command_arguments() {
+        let args = [
+            "/mount",
+            "--server",
+            "local",
+            "stdio://",
+            "--deny-tool=--read-only-tools",
+            "--no-exec-tool",
+            "--some-tool",
+            "--max-tool-calls=a=b=3",
+            "--allow-resource=foo://a?x=1",
+            "--command",
+            "fixture",
+            "--deny-tool",
+            "--read-only-tools",
+        ]
+        .map(OsString::from);
+        let (_, servers) = parse_mount(&args).unwrap();
+        let server = &servers[0];
+        assert!(!server.policy.allows_tool("--read-only-tools"));
+        assert_eq!(
+            server.policy.tool_policy("--some-tool"),
+            ToolPolicy::InspectOnly
+        );
+        assert_eq!(server.policy.tool_policy("a=b"), ToolPolicy::Budget(3));
+        assert!(server.policy.allows_resource("foo://a?x=1"));
+        assert_eq!(
+            server.command,
+            ["fixture", "--deny-tool", "--read-only-tools"]
+        );
     }
 
     #[tokio::test]

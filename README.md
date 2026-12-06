@@ -82,6 +82,8 @@ Each server accepts mount-time discovery filters and tool execution limits on bo
 - `--read-only-tools` and `--no-exec-tool NAME` expose matching tools with mode `0400` (`r--`), omit `user.mcp.remaining_calls`, and reject invocation ioctls with `EACCES`. Direct execution (`./tool --help`) fails without `+x`; read the script text, inspect `user.mcp.input_schema`, or run `bash PATH --help` instead.
 - `--max-tool-calls N` sets a default per-tool invocation budget for the server, and `--max-tool-calls NAME=N` sets the budget for `NAME` (`--read-only-tools` and `--no-exec-tool` still force inspect-only mode). Budgeted tools expose their remaining count via `user.mcp.remaining_calls`. Once `0` calls remain, the inode transitions from `0500` to `0400`, `user.mcp.remaining_calls` reads `0`, and subsequent invocations return `EACCES`.
 
+A mount option that requires a value reports an error if another mount option follows immediately. Use `--option=VALUE` to pass a literal value that looks like a mount option, as in `--deny-tool=--read-only-tools`.
+
 ## Serve a virtio-fs share
 
 Install the `mcpfs` binary and Bash inside the Linux guest for executable tool and search scripts. On the host, run the virtio-fs backend with that guest binary's path and a socket in a private runtime directory.
