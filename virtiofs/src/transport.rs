@@ -9,6 +9,7 @@ use fuse_backend_rs::api::filesystem::FileSystem;
 use fuse_backend_rs::api::server::{MAX_BUFFER_SIZE, Server};
 use fuse_backend_rs::transport::{FuseBuf, Reader, VirtioFsWriter, Writer};
 use mcpfs_ioctl::{FRAME, Prepared, RUN, Run};
+use mcpfs_vfs::FsError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
 use vhost::vhost_user::{Error as VhostError, Listener};
@@ -245,7 +246,12 @@ impl Backend {
             // Take capacity before RUN seals the input so EAGAIN can be retried.
             let slot = if request.cmd == RUN && in_size == 0 && out_size == 0 {
                 let Ok(slot) = self.calls.clone().try_acquire_owned() else {
-                    return job.error(&header, libc::EAGAIN);
+                    // Report policy denials even when no work slot is available.
+                    let error = match self.fs.vfs.check_tool_exec(header.nodeid, request.fh) {
+                        Err(FsError::PermissionDenied) => libc::EACCES,
+                        _ => libc::EAGAIN,
+                    };
+                    return job.error(&header, error);
                 };
                 Some(slot)
             } else {

@@ -506,7 +506,12 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
         .prefix("mcpfs-vu-")
         .tempdir_in("/tmp")?;
     let socket = directory.path().join("device.sock");
-    let mut daemon = start_daemon(&socket, directory.path())?;
+    let mut daemon = start_daemon_with(
+        &socket,
+        directory.path(),
+        &["--no-exec-tool", "lookup", "--max-tool-calls", "fail=0"],
+        false,
+    )?;
     let stream = daemon.connect(&socket)?;
     assert_eq!(socket.metadata()?.permissions().mode() & 0o777, 0o600);
     let mut guest = Guest::new(stream)?;
@@ -593,6 +598,12 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
     assert!(script.starts_with(b"#!/bin/bash\n"));
     assert!(std::str::from_utf8(&script)?.contains(HELPER));
 
+    let mut denied = Vec::new();
+    for name in ["lookup", "fail"] {
+        let ino = guest.lookup(ROOT, &["tools", name])?.nodeid;
+        denied.push((ino, guest.open(Opcode::Open, ino)?));
+    }
+
     let args = br#"{"foo":7}"#;
     let mut frame = [0; FRAME];
     frame[..4].copy_from_slice(&(args.len() as u32).to_le_bytes());
@@ -628,6 +639,14 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
         error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
         Some(libc::EAGAIN)
     );
+    for (ino, fh) in denied {
+        let error = guest.ioctl(ino, fh, RUN, &[], 0).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        guest.release(Opcode::Release, ino, fh)?;
+    }
     let deadline = Instant::now() + TIMEOUT;
     while !directory.path().join("started").exists() {
         ensure!(

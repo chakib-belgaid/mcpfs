@@ -126,10 +126,6 @@ enum Call {
 }
 
 impl Call {
-    fn is_input(&self) -> bool {
-        matches!(self, Self::Input(_))
-    }
-
     fn append(&mut self, data: &[u8], budget: &ByteBudget) -> Result<(), i32> {
         let Self::Input(input) = self else {
             return Err(libc::EALREADY);
@@ -238,17 +234,11 @@ impl Ioctls {
         let mut call = state.lock().unwrap();
         match cmd {
             APPEND if input.len() == FRAME && output == 0 => {
-                if !call.is_input() {
-                    return Err(libc::EALREADY);
-                }
                 vfs.check_tool_exec(ino, fh).map_err(errno)?;
                 call.append(input, &self.budget)?;
                 Ok(Prepared::Reply(Vec::new()))
             }
             RUN if input.is_empty() && output == 0 => {
-                if !call.is_input() {
-                    return Err(libc::EALREADY);
-                }
                 vfs.check_tool_exec(ino, fh).map_err(errno)?;
                 let input = call.begin()?;
                 drop(call);
@@ -661,7 +651,17 @@ mod tests {
                 .contains(&"user.mcp.remaining_calls")
         );
 
+        let assert_exhausted = |fh| {
+            for (cmd, input) in [(APPEND, &frame(b"{}")[..]), (RUN, &[][..])] {
+                assert_eq!(
+                    ioctls.prepare(&vfs, do_stuff, fh, cmd, input, 0).err(),
+                    Some(libc::EACCES)
+                );
+            }
+        };
+
         // NEXT still drains the N-th call's output after 0 calls remain.
+        assert_exhausted(winner_fh);
         let Prepared::Reply(chunk) = ioctls
             .prepare(&vfs, do_stuff, winner_fh, NEXT, &[], FRAME as u32)
             .unwrap()
@@ -677,6 +677,7 @@ mod tests {
             panic!("expected EOF");
         };
         assert!(payload(&eof).unwrap().is_empty());
+        assert_exhausted(winner_fh);
         ioctls.release(&vfs, do_stuff, first.fh);
         ioctls.release(&vfs, do_stuff, second.fh);
 
@@ -688,16 +689,7 @@ mod tests {
                 .as_ref()
                 .is_empty()
         );
-        assert_eq!(
-            ioctls
-                .prepare(&vfs, do_stuff, after.fh, APPEND, &frame(b"{}"), 0)
-                .err(),
-            Some(libc::EACCES)
-        );
-        assert_eq!(
-            ioctls.prepare(&vfs, do_stuff, after.fh, RUN, &[], 0).err(),
-            Some(libc::EACCES)
-        );
+        assert_exhausted(after.fh);
         ioctls.release(&vfs, do_stuff, after.fh);
 
         // A tool returning isError: true also consumes its budget slot.
