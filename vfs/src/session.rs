@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
@@ -11,10 +11,64 @@ use crate::{mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Policy {
+    pub(crate) allow_tools: HashSet<String>,
+    pub(crate) deny_tools: HashSet<String>,
+    pub(crate) allow_resources: HashSet<String>,
+    pub(crate) deny_resources: HashSet<String>,
+    pub(crate) read_only_tools: bool,
+    pub(crate) no_exec_tools: HashSet<String>,
+    pub(crate) default_tool_calls: Option<u64>,
+    pub(crate) tool_call_limits: HashMap<String, u64>,
+}
+
+impl Policy {
+    pub(crate) fn allows_tool(&self, name: &str) -> bool {
+        !self.deny_tools.contains(name)
+            && (self.allow_tools.is_empty() || self.allow_tools.contains(name))
+    }
+
+    pub(crate) fn allows_resource(&self, uri: &str) -> bool {
+        !self.deny_resources.contains(uri)
+            && (self.allow_resources.is_empty() || self.allow_resources.contains(uri))
+    }
+
+    pub(crate) fn allows_resource_under(&self, dir_uri: &str) -> bool {
+        if self.allow_resources.is_empty() {
+            return true;
+        }
+        let prefix = format!("{dir_uri}/");
+        self.allow_resources
+            .iter()
+            .any(|allowed| allowed == dir_uri || allowed.starts_with(&prefix))
+    }
+
+    pub(crate) fn tool_budget(&self, name: &str) -> Option<u64> {
+        if self.read_only_tools || self.no_exec_tools.contains(name) {
+            Some(0)
+        } else {
+            self.tool_call_limits
+                .get(name)
+                .copied()
+                .or(self.default_tool_calls)
+        }
+    }
+}
+
+fn utf8_value<'a>(flag: &str, value: &'a OsStr) -> Result<&'a str> {
+    let text = value
+        .to_str()
+        .with_context(|| format!("{flag} value must be UTF-8"))?;
+    ensure!(!text.is_empty(), "{flag} requires a non-empty value");
+    Ok(text)
+}
+
 pub struct Server {
     name: Option<String>,
     uri: String,
     resources: Vec<String>,
+    policy: Policy,
     token_env: Option<String>,
     command: Vec<OsString>,
 }
@@ -27,6 +81,7 @@ impl Server {
             name,
             uri,
             resources: Vec::new(),
+            policy: Policy::default(),
             token_env: None,
             command: Vec::new(),
         };
@@ -35,6 +90,68 @@ impl Server {
                 [flag, value, tail @ ..] if flag == "--resource" => {
                     let resource = value.to_str().context("resource URI must be UTF-8")?;
                     server.resources.push(resource.into());
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--allow-tool" => {
+                    server
+                        .policy
+                        .allow_tools
+                        .insert(utf8_value("--allow-tool", value)?.into());
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--deny-tool" => {
+                    server
+                        .policy
+                        .deny_tools
+                        .insert(utf8_value("--deny-tool", value)?.into());
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--allow-resource" => {
+                    server
+                        .policy
+                        .allow_resources
+                        .insert(utf8_value("--allow-resource", value)?.into());
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--deny-resource" => {
+                    server
+                        .policy
+                        .deny_resources
+                        .insert(utf8_value("--deny-resource", value)?.into());
+                    options = tail;
+                }
+                [flag, tail @ ..] if flag == "--read-only-tools" => {
+                    server.policy.read_only_tools = true;
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--no-exec-tool" => {
+                    server
+                        .policy
+                        .no_exec_tools
+                        .insert(utf8_value("--no-exec-tool", value)?.into());
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--max-tool-calls" => {
+                    let spec = utf8_value("--max-tool-calls", value)?;
+                    if let Some((tool_name, count)) = spec.rsplit_once('=') {
+                        ensure!(!tool_name.is_empty(), "invalid --max-tool-calls tool name");
+                        let limit: u64 = count.parse().context("invalid --max-tool-calls count")?;
+                        ensure!(
+                            server
+                                .policy
+                                .tool_call_limits
+                                .insert(tool_name.into(), limit)
+                                .is_none(),
+                            "duplicate --max-tool-calls for {tool_name}"
+                        );
+                    } else {
+                        ensure!(
+                            server.policy.default_tool_calls.is_none(),
+                            "duplicate default --max-tool-calls"
+                        );
+                        let limit: u64 = spec.parse().context("invalid --max-tool-calls count")?;
+                        server.policy.default_tool_calls = Some(limit);
+                    }
                     options = tail;
                 }
                 [flag, value, tail @ ..]
@@ -149,7 +266,13 @@ async fn start_server(
     let discover = async {
         tokio::time::timeout(
             mcp::TIMEOUT,
-            mcp::catalog(service.peer(), &server.resources, helper, paths),
+            mcp::catalog(
+                service.peer(),
+                &server.resources,
+                &server.policy,
+                helper,
+                paths,
+            ),
         )
         .await?
     };
@@ -388,5 +511,117 @@ mod tests {
                 .to_string()
                 .contains("duplicate server name")
         );
+    }
+
+    #[test]
+    fn catalog_filter_and_budget_options_are_scoped_and_validated() {
+        let args = [
+            "/mount",
+            "--server",
+            "alpha",
+            "stdio://",
+            "--allow-tool",
+            "do_stuff",
+            "--allow-tool",
+            "secret",
+            "--deny-tool",
+            "secret",
+            "--allow-resource",
+            "foo://a/b/c",
+            "--allow-resource",
+            "foo://a/private",
+            "--deny-resource",
+            "foo://a/private",
+            "--no-exec-tool",
+            "inspect",
+            "--max-tool-calls",
+            "5",
+            "--max-tool-calls",
+            "do_stuff=2",
+            "--max-tool-calls",
+            "inspect=9",
+            "--max-tool-calls",
+            "a=b=3",
+            "--command",
+            "fixture",
+            "--server",
+            "beta",
+            "https://example.com/mcp",
+            "--read-only-tools",
+            "--max-tool-calls",
+            "10",
+        ]
+        .map(OsString::from);
+        let (_, servers) = parse_mount(&args).unwrap();
+        let [alpha, beta] = servers.as_slice() else {
+            panic!("expected two servers");
+        };
+
+        assert!(alpha.policy.allows_tool("do_stuff"));
+        assert!(!alpha.policy.allows_tool("secret"));
+        assert!(!alpha.policy.allows_tool("other"));
+        assert!(alpha.policy.allows_resource("foo://a/b/c"));
+        assert!(!alpha.policy.allows_resource("foo://a/private"));
+        assert!(!alpha.policy.allows_resource("foo://a/other"));
+        assert!(alpha.policy.allows_resource_under("foo://a"));
+        assert!(!alpha.policy.allows_resource_under("skill://live"));
+        assert_eq!(alpha.policy.tool_budget("do_stuff"), Some(2));
+        assert_eq!(alpha.policy.tool_budget("a=b"), Some(3));
+        assert_eq!(alpha.policy.tool_budget("other"), Some(5));
+        assert_eq!(alpha.policy.tool_budget("inspect"), Some(0));
+
+        assert!(beta.policy.allows_tool("anything"));
+        assert_eq!(beta.policy.tool_budget("anything"), Some(0));
+
+        for (bad_args, expected) in [
+            (
+                vec!["https://example.com/mcp", "/mount", "--allow-tool", ""],
+                "--allow-tool requires a non-empty value",
+            ),
+            (
+                vec![
+                    "https://example.com/mcp",
+                    "/mount",
+                    "--max-tool-calls",
+                    "=2",
+                ],
+                "invalid --max-tool-calls tool name",
+            ),
+            (
+                vec![
+                    "https://example.com/mcp",
+                    "/mount",
+                    "--max-tool-calls",
+                    "do_stuff=bad",
+                ],
+                "invalid --max-tool-calls count",
+            ),
+            (
+                vec![
+                    "https://example.com/mcp",
+                    "/mount",
+                    "--max-tool-calls",
+                    "3",
+                    "--max-tool-calls",
+                    "4",
+                ],
+                "duplicate default --max-tool-calls",
+            ),
+            (
+                vec![
+                    "https://example.com/mcp",
+                    "/mount",
+                    "--max-tool-calls",
+                    "do_stuff=1",
+                    "--max-tool-calls",
+                    "do_stuff=2",
+                ],
+                "duplicate --max-tool-calls for do_stuff",
+            ),
+        ] {
+            let bad: Vec<_> = bad_args.into_iter().map(OsString::from).collect();
+            let err = format!("{:#}", parse_mount(&bad).err().unwrap());
+            assert!(err.contains(expected), "{err}");
+        }
     }
 }

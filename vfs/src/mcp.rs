@@ -30,6 +30,7 @@ use tokio::time::{Instant, sleep, timeout};
 use crate::cache::{self, Cache, Data, FetchTime, ReadInterests};
 use crate::catalog_budget::CatalogBudget;
 use crate::catalog_result::{LIST_SKILLS, RAW_CATALOG, READ_DIRECTORY};
+use crate::session::Policy;
 use crate::stdio::StdioTransport;
 use crate::tree::{
     DESCRIPTION, Entry, FRONTMATTER, Kind, MIME, NAME, Paths, Resource, Tree, add_resource,
@@ -461,8 +462,9 @@ impl<'a> SkillManifests<'a> {
         }
     }
 
-    fn collect(skills: &'a [Value], budget: &CatalogBudget) -> Result<Self> {
+    fn collect(skills: &'a [Value], policy: &Policy, budget: &CatalogBudget) -> Result<Self> {
         let mut result = Self::default();
+        let mut seen_dynamic = HashSet::new();
         for skill in skills {
             let uri = skill["uri"].as_str().context("skill missing entry URI")?;
             let root = uri
@@ -495,15 +497,19 @@ impl<'a> SkillManifests<'a> {
                                     .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
                             "invalid skill digest"
                         );
-                        result.register(file_uri, file, Some((digest, size)), budget)?;
                         has_entry |= file_uri == uri;
+                        if policy.allows_resource(file_uri) {
+                            result.register(file_uri, file, Some((digest, size)), budget)?;
+                        }
                     }
                     ensure!(has_entry, "skill manifest omits {uri}");
                 }
                 Some(Value::String(mode)) if mode == "dynamic" => {
-                    let file = result.register(uri, &Value::Null, None, budget)?;
-                    if !file.dynamic {
+                    if policy.allows_resource(uri) {
+                        let file = result.register(uri, &Value::Null, None, budget)?;
                         file.dynamic = true;
+                    }
+                    if policy.allows_resource_under(root) && seen_dynamic.insert(root) {
                         budget.charge(2 * size_of::<&str>())?;
                         result.dynamic_roots.push(root);
                     }
@@ -511,7 +517,9 @@ impl<'a> SkillManifests<'a> {
                 _ => bail!("invalid skill file manifest for {uri}"),
             }
             // Only the skill declaring this entry supplies its frontmatter.
-            result.files.get_mut(uri).unwrap().frontmatter = Some(&skill["frontmatter"]);
+            if let Some(file) = result.files.get_mut(uri) {
+                file.frontmatter = Some(&skill["frontmatter"]);
+            }
         }
         Ok(result)
     }
@@ -574,15 +582,16 @@ async fn add_skills(
     paths: &mut Paths,
     skills: &[Value],
     directory_read: bool,
+    policy: &Policy,
 ) -> Result<()> {
     let SkillManifests {
         mut files,
         dynamic_roots,
-    } = SkillManifests::collect(skills, &paths.bytes)?;
+    } = SkillManifests::collect(skills, policy, &paths.bytes)?;
     if directory_read {
         let mut listed = HashSet::new();
         for root in dynamic_roots {
-            read_skill_tree(client, paths, root, &mut listed, &mut files).await?;
+            read_skill_tree(client, paths, root, policy, &mut listed, &mut files).await?;
         }
     }
     for (uri, file) in files {
@@ -595,6 +604,7 @@ async fn read_skill_tree(
     client: &Client,
     paths: &mut Paths,
     root: &str,
+    policy: &Policy,
     listed: &mut HashSet<String>,
     manifests: &mut HashMap<&str, SkillFile<'_>>,
 ) -> Result<()> {
@@ -651,8 +661,17 @@ async fn read_skill_tree(
                 seen.insert(uri.to_owned());
                 let entry = Entry::resource(uri, &desc);
                 if matches!(entry.kind, Kind::Directory) {
-                    paths.bytes.charge(uri_storage(uri))?;
-                    dirs.push(uri.to_owned());
+                    if policy.allows_resource_under(uri) {
+                        paths.bytes.charge(uri_storage(uri))?;
+                        dirs.push(uri.to_owned());
+                    }
+                    if !policy.allows_resource(uri) {
+                        manifests.remove(uri);
+                        continue;
+                    }
+                } else if !policy.allows_resource(uri) {
+                    manifests.remove(uri);
+                    continue;
                 }
                 match manifests.remove(uri) {
                     Some(file) => project_skill_file(paths, uri, file, Some(entry))?,
@@ -668,6 +687,7 @@ async fn read_skill_tree(
 pub(crate) async fn catalog(
     client: &Client,
     extra: &[String],
+    policy: &Policy,
     helper: &Path,
     mut paths: Paths,
 ) -> Result<Tree> {
@@ -690,18 +710,25 @@ pub(crate) async fn catalog(
         discover(caps.tools.is_some(), "tools/list", "tools"),
     )?;
     for uri in extra {
-        add_resource(&mut paths, uri, Entry::resource(uri, &Value::Null))?;
+        if policy.allows_resource(uri) {
+            add_resource(&mut paths, uri, Entry::resource(uri, &Value::Null))?;
+        }
     }
     for desc in resources {
         let uri = desc["uri"].as_str().context("resource missing URI")?;
-        add_resource(&mut paths, uri, Entry::resource(uri, &desc))?;
+        if policy.allows_resource(uri) {
+            add_resource(&mut paths, uri, Entry::resource(uri, &desc))?;
+        }
     }
     let directory_read =
         skill_settings.and_then(|settings| settings["directoryRead"].as_bool()) == Some(true);
-    add_skills(client, &mut paths, &skills, directory_read).await?;
+    add_skills(client, &mut paths, &skills, directory_read, policy).await?;
     for desc in tools {
         let name = desc["name"].as_str().context("missing tool name")?;
-        let entry = paths.tool_entry(name, &desc, helper)?;
+        if !policy.allows_tool(name) {
+            continue;
+        }
+        let entry = paths.tool_entry(name, &desc, helper, policy.tool_budget(name))?;
         paths.insert(vec!["tools".into(), component(name)], entry)?;
     }
     Tree::build(paths)
@@ -896,9 +923,15 @@ mod tests {
         rt.block_on(async {
             let (_server, _lines, uri) = http_fixture(&[]).await;
             let service = connect(&uri, &[], None, &[]).await.unwrap();
-            let tree = catalog(service.peer(), &[], Path::new("mcpfs"), Paths::default())
-                .await
-                .unwrap();
+            let tree = catalog(
+                service.peer(),
+                &[],
+                &Policy::default(),
+                Path::new("mcpfs"),
+                Paths::default(),
+            )
+            .await
+            .unwrap();
             assert!(tree.node(ROOT).unwrap().child("tools").is_some());
             let result = call(service.peer(), "do_stuff", Map::new()).await.unwrap();
             assert_eq!(result.status, ToolStatus::Json);
@@ -929,9 +962,15 @@ mod tests {
 
     async fn check_extension_discovery(service: Session) {
         let client = service.peer();
-        let tree = catalog(client, &[], Path::new("mcpfs"), Paths::default())
-            .await
-            .unwrap();
+        let tree = catalog(
+            client,
+            &[],
+            &Policy::default(),
+            Path::new("mcpfs"),
+            Paths::default(),
+        )
+        .await
+        .unwrap();
         let skill_file = |parts: &[&str]| {
             parts.iter().fold(tree.node(ROOT).unwrap(), |node, part| {
                 tree.node(node.child(part).unwrap()).unwrap()
@@ -1052,9 +1091,15 @@ mod tests {
                 let service = connect("stdio://", &server_command(mode), None, &[])
                     .await
                     .unwrap();
-                let tree = catalog(service.peer(), &extra, Path::new("mcpfs"), Paths::default())
-                    .await
-                    .unwrap();
+                let tree = catalog(
+                    service.peer(),
+                    &extra,
+                    &Policy::default(),
+                    Path::new("mcpfs"),
+                    Paths::default(),
+                )
+                .await
+                .unwrap();
                 let root = tree.node(ROOT).unwrap();
                 assert_eq!(
                     root.children
@@ -1095,7 +1140,9 @@ mod tests {
             });
             for skills in [[nested.clone(), parent.clone()], [parent, nested]] {
                 let mut paths = Paths::default();
-                add_skills(client, &mut paths, &skills, true).await.unwrap();
+                add_skills(client, &mut paths, &skills, true, &Policy::default())
+                    .await
+                    .unwrap();
                 let entry = catalog_resource(&paths, shared).unwrap();
                 assert_eq!(entry.attrs[MIME], b"text/plain");
                 assert_eq!(entry.attrs[DESCRIPTION], b"Shared reference");
@@ -1129,9 +1176,15 @@ mod tests {
             let skill = json!({"uri": uri, "frontmatter": {"name": "Manual"}, "resources": files});
             let mut paths = Paths::default();
             let initial = paths.bytes.remaining();
-            add_skills(service.peer(), &mut paths, &[skill], false)
-                .await
-                .unwrap();
+            add_skills(
+                service.peer(),
+                &mut paths,
+                &[skill],
+                false,
+                &Policy::default(),
+            )
+            .await
+            .unwrap();
             charges.push(initial - paths.bytes.remaining());
             assert_eq!(
                 catalog_resource(&paths, uri).unwrap().attrs[FRONTMATTER],
@@ -1157,7 +1210,9 @@ mod tests {
         let skill = json!({"uri": nested, "frontmatter": "first", "resources": [&nested_file]});
         let updated = json!({"uri": nested, "frontmatter": "latest", "resources": "dynamic"});
         let skills = [skill.clone(), updated, parent.clone()];
-        let manifests = SkillManifests::collect(&skills, &CatalogBudget::default()).unwrap();
+        let manifests =
+            SkillManifests::collect(&skills, &Policy::default(), &CatalogBudget::default())
+                .unwrap();
         assert_eq!(manifests.files.len(), 2);
         assert_eq!(manifests.files[nested].frontmatter, Some(&json!("latest")));
         assert_eq!(
@@ -1174,17 +1229,22 @@ mod tests {
             let single = json!({"uri": nested, "resources": [&nested_file, &conflicting]});
             let other = json!({"uri": nested, "resources": [&conflicting]});
             for skills in [vec![single], vec![parent.clone(), other]] {
-                let error = SkillManifests::collect(&skills, &CatalogBudget::default())
-                    .err()
-                    .unwrap();
+                let error =
+                    SkillManifests::collect(&skills, &Policy::default(), &CatalogBudget::default())
+                        .err()
+                        .unwrap();
                 assert!(error.to_string().contains("conflicting skill manifests"));
             }
         }
         // A different manifest listing this entry cannot satisfy its owner's requirement.
         let missing = json!({"uri": nested, "resources": []});
-        let error = SkillManifests::collect(&[parent, missing], &CatalogBudget::default())
-            .err()
-            .unwrap();
+        let error = SkillManifests::collect(
+            &[parent, missing],
+            &Policy::default(),
+            &CatalogBudget::default(),
+        )
+        .err()
+        .unwrap();
         assert!(error.to_string().contains("skill manifest omits"));
     }
 
@@ -1195,9 +1255,15 @@ mod tests {
             for mode in ["--modern", "--legacy", "--corrupt"] {
                 let cmd = server_command(mode);
                 let service = connect("stdio://", &cmd, None, &[]).await.unwrap();
-                let tree = catalog(service.peer(), &[], Path::new("mcpfs"), Paths::default())
-                    .await
-                    .unwrap();
+                let tree = catalog(
+                    service.peer(),
+                    &[],
+                    &Policy::default(),
+                    Path::new("mcpfs"),
+                    Paths::default(),
+                )
+                .await
+                .unwrap();
                 let mut node = tree.node(ROOT).unwrap();
                 for part in ["skills", "org", "demo", "SKILL.md"] {
                     node = tree.node(node.child(part).unwrap()).unwrap();
@@ -1214,5 +1280,110 @@ mod tests {
                 service.cancel().await.unwrap();
             }
         });
+    }
+
+    #[tokio::test]
+    async fn catalog_filters_omit_excluded_items_from_tree_search_and_skill_walks() {
+        let log_path = std::env::temp_dir().join(format!(
+            "mcpfs-filter-req-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cmd = server_command("--modern");
+        cmd.push("--request-log".into());
+        cmd.push(log_path.clone().into());
+        let service = connect("stdio://", &cmd, None, &[]).await.unwrap();
+        let policy = Policy {
+            allow_tools: HashSet::from(["do_stuff".into(), "lookup".into()]),
+            deny_tools: HashSet::from(["lookup".into()]),
+            allow_resources: HashSet::from([
+                "foo://a/b/c".into(),
+                "param://allowed".into(),
+                "param://denied".into(),
+                "skill://org/demo/SKILL.md".into(),
+                "skill://org/demo/ref/a.txt".into(),
+            ]),
+            deny_resources: HashSet::from([
+                "param://denied".into(),
+                "skill://org/demo/ref/a.txt".into(),
+            ]),
+            ..Policy::default()
+        };
+        let extra = vec!["param://allowed".into(), "param://denied".into()];
+        let mut tree = catalog(
+            service.peer(),
+            &extra,
+            &policy,
+            Path::new("mcpfs"),
+            Paths::default(),
+        )
+        .await
+        .unwrap();
+        tree.add_search(Path::new("mcpfs")).unwrap();
+
+        let requests = std::fs::read_to_string(&log_path).unwrap();
+        let _ = std::fs::remove_file(&log_path);
+        // Dynamic skill://live was excluded by allow_resources, so no directory walk occurred.
+        assert!(!requests.lines().any(|line| line == READ_DIRECTORY));
+
+        let tools = tree
+            .node(tree.node(ROOT).unwrap().child("tools").unwrap())
+            .unwrap();
+        assert_eq!(
+            tools
+                .children
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["do_stuff"]
+        );
+
+        let demo_dir = ["skills", "org", "demo"]
+            .iter()
+            .fold(tree.node(ROOT).unwrap(), |node, part| {
+                tree.node(node.child(part).unwrap()).unwrap()
+            });
+        assert_eq!(
+            demo_dir
+                .children
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["SKILL.md"]
+        );
+        assert!(
+            tree.node(tree.node(ROOT).unwrap().child("skills").unwrap())
+                .unwrap()
+                .child("live")
+                .is_none()
+        );
+
+        let Kind::Search(index) = &tree
+            .node(tree.node(ROOT).unwrap().child("search").unwrap())
+            .unwrap()
+            .entry
+            .kind
+        else {
+            panic!("expected search script");
+        };
+        let index = std::str::from_utf8(index).unwrap();
+        assert!(index.contains("tools/do_stuff"));
+        assert!(index.contains("resources/foo/a/b/c"));
+        assert!(index.contains("resources/param/allowed"));
+        assert!(index.contains("skills/org/demo/SKILL.md"));
+        for excluded in [
+            "lookup",
+            "bad%2Ftool",
+            "blob",
+            "param/denied",
+            "ref/a.txt",
+            "skills/live",
+        ] {
+            assert!(!index.contains(excluded), "leaked {excluded} in search");
+        }
+        service.cancel().await.unwrap();
     }
 }

@@ -40,6 +40,7 @@ pub enum FsError {
     BadHandle,
     NoAttribute,
     NotTool,
+    PermissionDenied,
     TooManyOpenFiles,
     SnapshotBudget,
     Io,
@@ -262,7 +263,10 @@ impl Vfs {
         let node = self.node(ino)?;
         let (perm, size, modified) = match &node.entry.kind {
             Kind::Directory => (0o500, 0, self.mounted),
-            Kind::Tool(tool) => (0o500, tool.script.len() as u64, self.mounted),
+            Kind::Tool(tool) => {
+                let perm = if tool.can_execute() { 0o500 } else { 0o400 };
+                (perm, tool.script.len() as u64, self.mounted)
+            }
             Kind::Search(script) => (0o500, script.len() as u64, self.mounted),
             Kind::Resource(_) => {
                 let handles = self.handles.lock().unwrap();
@@ -483,6 +487,17 @@ impl Vfs {
         Ok(())
     }
 
+    pub fn check_tool_exec(&self, ino: u64, fh: u64) -> Result<(), FsError> {
+        self.validate_tool(ino, fh)?;
+        let Some(Kind::Tool(tool)) = self.tree.node(ino).map(|node| &node.entry.kind) else {
+            return Err(FsError::NotTool);
+        };
+        if !tool.can_execute() {
+            return Err(FsError::PermissionDenied);
+        }
+        Ok(())
+    }
+
     pub async fn invoke(
         &self,
         ino: u64,
@@ -494,6 +509,9 @@ impl Vfs {
         let Kind::Tool(tool) = &node.entry.kind else {
             return Err(FsError::NotTool);
         };
+        if !tool.reserve_call() {
+            return Err(FsError::PermissionDenied);
+        }
         let backend = &self.backends[node.server];
         let result = mcp::call(&backend.client, &tool.name, arguments).await;
         // A failed tool call may also have changed remote state.

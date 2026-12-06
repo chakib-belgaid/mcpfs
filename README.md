@@ -73,6 +73,15 @@ Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bear
 
 The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
 
+### Catalog filters and tool budgets
+
+Each server accepts mount-time discovery filters and tool execution limits on both `mcpfs-fusefs` and `mcpfs-virtiofs`:
+
+- `--allow-tool NAME` and `--deny-tool NAME` include or exclude advertised tools by exact name (`--deny-tool` overrides `--allow-tool`).
+- `--allow-resource URI` and `--deny-resource URI` include or exclude resource and skill-file URIs (`--deny-resource` overrides `--allow-resource`). Excluded entries are omitted from directory listings, lookups, extended attributes, and `search`.
+- `--read-only-tools` and `--no-exec-tool NAME` expose matching tools with mode `0400` (`r--`) and reject invocation ioctls with `EACCES`. Direct execution (`./tool --help`) fails without `+x`; read the script text, inspect `user.mcp.input_schema`, or run `bash PATH --help` instead.
+- `--max-tool-calls N` sets a default per-tool invocation budget for the server, and `--max-tool-calls NAME=N` sets the budget for `NAME` (`--read-only-tools` and `--no-exec-tool` still force `0`). Once `0` calls remain, the inode transitions from `0500` to `0400` and subsequent invocations return `EACCES`.
+
 ## Serve a virtio-fs share
 
 Install the `mcpfs` binary and Bash inside the Linux guest for executable tool and search scripts. On the host, run the virtio-fs backend with that guest binary's path and a socket in a private runtime directory.

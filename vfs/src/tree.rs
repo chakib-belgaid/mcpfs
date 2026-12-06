@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
@@ -28,6 +29,34 @@ pub(crate) struct Resource {
 pub(crate) struct Tool {
     pub(crate) name: String,
     pub(crate) script: Arc<[u8]>,
+    pub(crate) remaining_calls: Option<Arc<AtomicU64>>,
+}
+
+impl Tool {
+    pub(crate) fn can_execute(&self) -> bool {
+        self.remaining_calls
+            .as_ref()
+            .is_none_or(|remaining| remaining.load(Ordering::Acquire) > 0)
+    }
+
+    pub(crate) fn reserve_call(&self) -> bool {
+        let Some(remaining) = &self.remaining_calls else {
+            return true;
+        };
+        let mut current = remaining.load(Ordering::Acquire);
+        while let Some(next) = current.checked_sub(1) {
+            match remaining.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+        false
+    }
 }
 
 /// One advertised file or directory, with its original MCP identity.
@@ -83,7 +112,14 @@ impl Entry {
             Kind::Resource(resource) => {
                 resource.uri.capacity() + resource.digest.as_ref().map_or(0, String::capacity)
             }
-            Kind::Tool(tool) => tool.name.capacity() + tool.script.len(),
+            Kind::Tool(tool) => {
+                tool.name.capacity()
+                    + tool.script.len()
+                    + tool
+                        .remaining_calls
+                        .as_ref()
+                        .map_or(0, |_| size_of::<AtomicU64>())
+            }
             Kind::Search(bytes) => bytes.len(),
         };
         identity
@@ -208,8 +244,14 @@ impl Paths {
             .write_bytes(|out| Ok(serde_json::to_writer(out, value)?))
     }
 
-    /// Build an executable inode and expose the tool's wire schemas verbatim as JSON.
-    pub(crate) fn tool_entry(&self, name: &str, desc: &Value, executable: &Path) -> Result<Entry> {
+    /// Build a tool inode and expose the tool's wire schemas verbatim as JSON.
+    pub(crate) fn tool_entry(
+        &self,
+        name: &str,
+        desc: &Value,
+        executable: &Path,
+        budget: Option<u64>,
+    ) -> Result<Entry> {
         // Help and option rendering have per-tool bounds. The helper path is
         // the one caller-supplied part without such a limit.
         let available = self
@@ -236,6 +278,7 @@ impl Paths {
             kind: Kind::Tool(Tool {
                 name: name.into(),
                 script: crate::tool::script(executable, name, desc).into(),
+                remaining_calls: budget.map(|n| Arc::new(AtomicU64::new(n))),
             }),
             attrs,
             size: 0,
@@ -685,7 +728,7 @@ mod tests {
         let helper = Path::new("mcpfs");
         let name = "lookup";
         let desc = json!({"inputSchema": {"type": "object"}, "description": "Find a record"});
-        let entry = paths.tool_entry(name, &desc, helper).unwrap();
+        let entry = paths.tool_entry(name, &desc, helper, None).unwrap();
         let Kind::Tool(tool) = &entry.kind else {
             unreachable!()
         };
