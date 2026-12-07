@@ -30,6 +30,7 @@ use tokio::time::{Instant, sleep, timeout};
 use crate::cache::{self, Cache, Data, FetchTime, ReadInterests};
 use crate::catalog_budget::CatalogBudget;
 use crate::catalog_result::{LIST_SKILLS, RAW_CATALOG, READ_DIRECTORY};
+use crate::session::ToolFilter;
 use crate::stdio::StdioTransport;
 use crate::tree::{
     DESCRIPTION, Entry, FRONTMATTER, Kind, MIME, NAME, Paths, Resource, Tree, add_resource,
@@ -668,6 +669,7 @@ async fn read_skill_tree(
 pub(crate) async fn catalog(
     client: &Client,
     extra: &[String],
+    tool_filter: &ToolFilter,
     helper: &Path,
     mut paths: Paths,
 ) -> Result<Tree> {
@@ -701,6 +703,9 @@ pub(crate) async fn catalog(
     add_skills(client, &mut paths, &skills, directory_read).await?;
     for desc in tools {
         let name = desc["name"].as_str().context("missing tool name")?;
+        if !tool_filter.allows(name) {
+            continue;
+        }
         let entry = paths.tool_entry(name, &desc, helper)?;
         paths.insert(vec!["tools".into(), component(name)], entry)?;
     }
@@ -896,9 +901,15 @@ mod tests {
         rt.block_on(async {
             let (_server, _lines, uri) = http_fixture(&[]).await;
             let service = connect(&uri, &[], None, &[]).await.unwrap();
-            let tree = catalog(service.peer(), &[], Path::new("mcpfs"), Paths::default())
-                .await
-                .unwrap();
+            let tree = catalog(
+                service.peer(),
+                &[],
+                &ToolFilter::default(),
+                Path::new("mcpfs"),
+                Paths::default(),
+            )
+            .await
+            .unwrap();
             assert!(tree.node(ROOT).unwrap().child("tools").is_some());
             let result = call(service.peer(), "do_stuff", Map::new()).await.unwrap();
             assert_eq!(result.status, ToolStatus::Json);
@@ -929,9 +940,15 @@ mod tests {
 
     async fn check_extension_discovery(service: Session) {
         let client = service.peer();
-        let tree = catalog(client, &[], Path::new("mcpfs"), Paths::default())
-            .await
-            .unwrap();
+        let tree = catalog(
+            client,
+            &[],
+            &ToolFilter::default(),
+            Path::new("mcpfs"),
+            Paths::default(),
+        )
+        .await
+        .unwrap();
         let skill_file = |parts: &[&str]| {
             parts.iter().fold(tree.node(ROOT).unwrap(), |node, part| {
                 tree.node(node.child(part).unwrap()).unwrap()
@@ -1052,9 +1069,15 @@ mod tests {
                 let service = connect("stdio://", &server_command(mode), None, &[])
                     .await
                     .unwrap();
-                let tree = catalog(service.peer(), &extra, Path::new("mcpfs"), Paths::default())
-                    .await
-                    .unwrap();
+                let tree = catalog(
+                    service.peer(),
+                    &extra,
+                    &ToolFilter::default(),
+                    Path::new("mcpfs"),
+                    Paths::default(),
+                )
+                .await
+                .unwrap();
                 let root = tree.node(ROOT).unwrap();
                 assert_eq!(
                     root.children
@@ -1195,9 +1218,15 @@ mod tests {
             for mode in ["--modern", "--legacy", "--corrupt"] {
                 let cmd = server_command(mode);
                 let service = connect("stdio://", &cmd, None, &[]).await.unwrap();
-                let tree = catalog(service.peer(), &[], Path::new("mcpfs"), Paths::default())
-                    .await
-                    .unwrap();
+                let tree = catalog(
+                    service.peer(),
+                    &[],
+                    &ToolFilter::default(),
+                    Path::new("mcpfs"),
+                    Paths::default(),
+                )
+                .await
+                .unwrap();
                 let mut node = tree.node(ROOT).unwrap();
                 for part in ["skills", "org", "demo", "SKILL.md"] {
                     node = tree.node(node.child(part).unwrap()).unwrap();

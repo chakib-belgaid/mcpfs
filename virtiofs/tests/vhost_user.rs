@@ -102,12 +102,13 @@ impl Drop for Daemon {
     }
 }
 
-fn start_daemon(socket: &Path, gate: &Path) -> Result<Daemon> {
+fn start_daemon(socket: &Path, gate: &Path, mount_options: &[&str]) -> Result<Daemon> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
     Ok(Daemon(
         Command::new(env!("CARGO_BIN_EXE_mcpfs-virtiofs"))
             .args(["--guest-helper", HELPER, "stdio://"])
             .arg(socket)
+            .args(mount_options)
             .args(["--", "python3"])
             .arg(fixture)
             .arg("--hold-tool")
@@ -457,7 +458,7 @@ fn virtiofs_removes_socket_when_signalled() -> Result<()> {
         .prefix("mcpfs-vu-")
         .tempdir_in("/tmp")?;
     let socket = directory.path().join("device.sock");
-    let mut daemon = start_daemon(&socket, directory.path())?;
+    let mut daemon = start_daemon(&socket, directory.path(), &[])?;
     daemon.wait_for_socket(&socket)?;
 
     // SIGINT while waiting for a guest, then SIGTERM with an active connection.
@@ -477,7 +478,7 @@ fn virtiofs_removes_socket_when_signalled() -> Result<()> {
         assert!(!socket.try_exists()?);
         drop(guest);
 
-        daemon = start_daemon(&socket, directory.path())?;
+        daemon = start_daemon(&socket, directory.path(), &[])?;
         daemon.wait_for_socket(&socket)?;
     }
     let mut guest = Guest::new(daemon.connect(&socket)?)?;
@@ -494,7 +495,18 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
         .prefix("mcpfs-vu-")
         .tempdir_in("/tmp")?;
     let socket = directory.path().join("device.sock");
-    let mut daemon = start_daemon(&socket, directory.path())?;
+    let mut daemon = start_daemon(
+        &socket,
+        directory.path(),
+        &[
+            "--allow-tool",
+            "do_stuff",
+            "--allow-tool",
+            "lookup",
+            "--deny-tool",
+            "lookup",
+        ],
+    )?;
     let stream = daemon.connect(&socket)?;
     assert_eq!(socket.metadata()?.permissions().mode() & 0o777, 0o600);
     let mut guest = Guest::new(stream)?;
@@ -508,6 +520,14 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
         [".", "..", "resources", "search", "skills", "tools"]
     );
     guest.release(Opcode::Releasedir, ROOT, fh)?;
+
+    let tools = guest.lookup(ROOT, &["tools"])?.nodeid;
+    let fh = guest.open(Opcode::Opendir, tools)?;
+    assert_eq!(
+        names(&guest.read(Opcode::Readdir, tools, fh, 0, 4096)?)?,
+        [".", "..", "do_stuff"]
+    );
+    guest.release(Opcode::Releasedir, tools, fh)?;
 
     let changing = guest
         .lookup(ROOT, &["resources", "cache", "fixture", "zero"])?
@@ -667,7 +687,7 @@ fn guest_open_capacity_recovers_after_release_and_destroy() -> Result<()> {
         .prefix("mcpfs-vu-")
         .tempdir_in("/tmp")?;
     let socket = directory.path().join("device.sock");
-    let mut daemon = start_daemon(&socket, directory.path())?;
+    let mut daemon = start_daemon(&socket, directory.path(), &[])?;
     let mut guest = Guest::new(daemon.connect(&socket)?)?;
     guest.init()?;
 

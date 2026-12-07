@@ -73,6 +73,18 @@ Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bear
 
 The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
 
+### Filter a server's tools
+
+Use repeatable `--allow-tool NAME` and `--deny-tool NAME` mount options to choose which tools a server exposes. Names match the server's advertised tool names exactly and are case-sensitive. If you give any `--allow-tool` options, only those names are eligible. A name in `--deny-tool` is always hidden. Hidden tools are absent from both per-server and merged `tools/` directories and from `/search`.
+
+```bash
+target/release/mcpfs-fusefs mount /tmp/mcp \
+  --server docs https://developers.openai.com/mcp --allow-tool search_openai_docs \
+  --server local stdio:// --deny-tool delete_file --command /path/to/mcp-server
+```
+
+For a single-server mount, put the filters after the mountpoint and before `--` if there is a stdio command. In named mounts, put each server's filters before `--command`. Both FUSE and virtio-fs use the same options. For a tool name that starts with `--`, use `--allow-tool=NAME` or `--deny-tool=NAME`.
+
 ## Serve a virtio-fs share
 
 Install the `mcpfs` binary and Bash inside the Linux guest for executable tool and search scripts. On the host, run the virtio-fs backend with that guest binary's path and a socket in a private runtime directory.

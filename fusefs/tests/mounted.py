@@ -358,7 +358,7 @@ def mounted(path, mount_args=(), server_args=(), *, named_servers=()):
     command = [sys.argv[1], "mount"]
     if named_servers:
         command.append(path)
-        for name in named_servers:
+        for name, options in named_servers:
             command.extend(
                 [
                     "--server",
@@ -366,6 +366,7 @@ def mounted(path, mount_args=(), server_args=(), *, named_servers=()):
                     "stdio://",
                     "--resource",
                     f"foo://a/{name}_only",
+                    *options,
                     "--command",
                     *sys.argv[2:],
                     "--fixture-name",
@@ -424,8 +425,33 @@ def main():
         gate.mkdir()
         with mounted(Path(tmp) / "concurrent", server_args=("--hold-tool", gate)) as root:
             check_concurrent_requests(root, gate)
-        with mounted(Path(tmp) / "merged", named_servers=("alpha", "tools")) as root:
+        with mounted(Path(tmp) / "merged", named_servers=(("alpha", ()), ("tools", ()))) as root:
             check_merged_catalog(root)
+        with mounted(
+            Path(tmp) / "filtered-single",
+            ("--allow-tool=bad/tool", "--deny-tool", "BAD/TOOL"),
+        ) as root:
+            assert os.listdir(root / "tools") == ["bad%2Ftool"]
+            assert run_search(root, "--tools", "bad/tool") == ["tools/bad%2Ftool"]
+        with mounted(
+            Path(tmp) / "filtered-named",
+            named_servers=(
+                (
+                    "alpha",
+                    ("--allow-tool", "do_stuff", "--allow-tool", "lookup", "--deny-tool", "lookup"),
+                ),
+                ("beta", ("--deny-tool", "do_stuff", "--deny-tool", "lookup")),
+            ),
+        ) as root:
+            assert os.listdir(root / "alpha/tools") == ["do_stuff"]
+            assert not (root / "beta/tools/do_stuff").exists()
+            assert (root / "beta/tools/beta_only").is_file()
+            assert not (root / "tools/lookup").exists()
+            assert not (root / "tools/alpha:do_stuff").exists()
+            assert run_search(root, "--tools", "do_stuff") == ["tools/do_stuff"]
+            assert run_search(root, "--tools", "lookup") == []
+            assert invoke(root / "tools/do_stuff", {}) == {"fixture": "alpha:do_stuff"}
+            assert (root / "alpha/resources/foo/a/b/c").is_file()
 
 
 if __name__ == "__main__":

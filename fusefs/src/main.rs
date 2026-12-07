@@ -9,9 +9,11 @@ use mcpfs_vfs::{Vfs, parse_mount};
 use tokio::runtime::Runtime;
 
 const USAGE: &str = "\
-mcpfs-fusefs mount SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]
-mcpfs-fusefs mount MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
+mcpfs-fusefs mount SERVER_URI MOUNTPOINT [OPTIONS...] [-- PROGRAM ARG...]
+mcpfs-fusefs mount MOUNTPOINT --server NAME URI [OPTIONS...] [--command PROGRAM ARG...] [--server NAME URI ...]...
 
+Repeatable server options: --resource URI, --allow-tool NAME, --deny-tool NAME.
+Named HTTP servers also accept --bearer-token-env VAR.
 In a named mount, --command consumes arguments up to the next --server.";
 
 fn mount(args: &[OsString]) -> Result<bool> {

@@ -11,10 +11,31 @@ use crate::{mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 
+#[derive(Default)]
+pub(crate) struct ToolFilter {
+    allow: HashSet<String>,
+    deny: HashSet<String>,
+}
+
+impl ToolFilter {
+    pub(crate) fn allows(&self, name: &str) -> bool {
+        !self.deny.contains(name) && (self.allow.is_empty() || self.allow.contains(name))
+    }
+}
+
+fn tool_filter_option(arg: &OsStr) -> Option<(&str, Option<&str>)> {
+    let arg = arg.to_str()?;
+    let (flag, value) = arg
+        .split_once('=')
+        .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+    matches!(flag, "--allow-tool" | "--deny-tool").then_some((flag, value))
+}
+
 pub struct Server {
     name: Option<String>,
     uri: String,
     resources: Vec<String>,
+    tool_filter: ToolFilter,
     token_env: Option<String>,
     command: Vec<OsString>,
 }
@@ -27,12 +48,41 @@ impl Server {
             name,
             uri,
             resources: Vec::new(),
+            tool_filter: ToolFilter::default(),
             token_env: None,
             command: Vec::new(),
         };
-        while !options.is_empty() {
+        while let Some((arg, tail)) = options.split_first() {
+            if let Some((flag, inline_value)) = tool_filter_option(arg) {
+                let name = match inline_value {
+                    Some(name) => {
+                        options = tail;
+                        name
+                    }
+                    None => {
+                        let (name, rest) = tail
+                            .split_first()
+                            .with_context(|| format!("{flag} requires a tool name"))?;
+                        let name = name.to_str().context("tool name must be UTF-8")?;
+                        ensure!(!name.starts_with("--"), "{flag} requires a tool name");
+                        options = rest;
+                        name
+                    }
+                };
+                ensure!(!name.is_empty(), "{flag} requires a tool name");
+                let names = match flag {
+                    "--allow-tool" => &mut server.tool_filter.allow,
+                    _ => &mut server.tool_filter.deny,
+                };
+                names.insert(name.into());
+                continue;
+            }
             match options {
                 [flag, value, tail @ ..] if flag == "--resource" => {
+                    ensure!(
+                        tool_filter_option(value).is_none(),
+                        "--resource requires a URI"
+                    );
                     let resource = value.to_str().context("resource URI must be UTF-8")?;
                     server.resources.push(resource.into());
                     options = tail;
@@ -40,6 +90,10 @@ impl Server {
                 [flag, value, tail @ ..]
                     if flag == "--bearer-token-env" && server.name.is_some() =>
                 {
+                    ensure!(
+                        tool_filter_option(value).is_none(),
+                        "--bearer-token-env requires an environment variable name"
+                    );
                     ensure!(
                         server.uri != "stdio://",
                         "--bearer-token-env is only valid for HTTP servers"
@@ -149,7 +203,13 @@ async fn start_server(
     let discover = async {
         tokio::time::timeout(
             mcp::TIMEOUT,
-            mcp::catalog(service.peer(), &server.resources, helper, paths),
+            mcp::catalog(
+                service.peer(),
+                &server.resources,
+                &server.tool_filter,
+                helper,
+                paths,
+            ),
         )
         .await?
     };
@@ -367,6 +427,47 @@ mod tests {
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
         assert_eq!(servers[0].command, ["fixture"]);
+    }
+
+    #[test]
+    fn tool_filter_values_cannot_consume_mount_options() {
+        for (options, expected) in [
+            (&["--allow-tool"][..], "--allow-tool requires a tool name"),
+            (
+                &["--deny-tool", "--allow-tool", "lookup"],
+                "--deny-tool requires a tool name",
+            ),
+            (
+                &["--deny-tool", "--", "fixture"],
+                "--deny-tool requires a tool name",
+            ),
+            (&["--allow-tool="], "--allow-tool requires a tool name"),
+            (
+                &["--resource", "--deny-tool=lookup"],
+                "--resource requires a URI",
+            ),
+        ] {
+            let args = ["stdio://", "/mount"]
+                .into_iter()
+                .chain(options.iter().copied())
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            assert_eq!(parse_mount(&args).err().unwrap().to_string(), expected);
+        }
+
+        let args = [
+            "stdio://",
+            "/mount",
+            "--allow-tool=--deny-tool",
+            "--",
+            "fixture",
+            "--allow-tool",
+        ]
+        .map(OsString::from);
+        let (_, servers) = parse_mount(&args).unwrap();
+        assert!(servers[0].tool_filter.allows("--deny-tool"));
+        assert!(!servers[0].tool_filter.allows("lookup"));
+        assert_eq!(servers[0].command, ["fixture", "--allow-tool"]);
     }
 
     #[test]
